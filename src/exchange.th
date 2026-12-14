@@ -1,0 +1,208 @@
+import { randomUUID, randomBytes } from "node:crypto";
+import { Schema } from "schema";
+import { rows, run, atomic, Rejected, Expired, LedgerError, InsufficientFunds, InsufficientShares } from "./database.th";
+import { Account, Book, Pricing, account, start, holdings, version, portfolio } from "./accounts.th";
+
+export type Side = "buy" | "sell";
+export type Review = {
+    id: string; priceCents: int; estimatedTotalCents: int; cashAfterCents: int; sharesAfter: int; expires: int;
+};
+export type Liquidation = { id: string; book: Book; expires: int; };
+export type Sale = { cashCents: int; proceedsCents: int; fills: Fill[]; };
+export type Fill = {
+    side: Side; symbol: string; quantity: int; priceCents: int;
+    cashCents: int; totalCents: int; replayed: bool;
+};
+export type Purchase = { costCents: int; cashCents: int; };
+type Order = {
+    profile: string; side: Side; symbol: string; quantity: int;
+    status: string; expires: int; filled: int?; cash: int?;
+};
+
+task order(id: string) {
+    return Schema.decode<Order?>(rows(`
+        SELECT profile_id AS profile, side, symbol, quantity, status, expires_at AS expires,
+            filled_price_cents AS filled, cash_after_cents AS cash FROM orders WHERE id = ?
+    `, id)?[0])?;
+}
+
+task owned(owner: Account, id: string) {
+    const current = order(id)?;
+    if (current == none || current.profile != owner.id) fail Rejected("Unknown order");
+    return current;
+}
+
+task receipt(item: Order, owner: Account): Fill ! Rejected {
+    const cents = item.filled;
+    if (item.status != "filled" || cents == none) fail Rejected("Not filled");
+    return { side: item.side, symbol: item.symbol, quantity: item.quantity, priceCents: cents,
+        cashCents: item.cash ?? owner.cashCents, totalCents: cents * item.quantity, replayed: true };
+}
+
+task check(owner: Account, side: Side, symbol: string, quantity: int, price: int) {
+    if (quantity <= 0 || price <= 0 || quantity > 9_007_199_254_740_991 / price) fail Rejected("Invalid order size");
+    const total = quantity * price;
+    const position = Schema.decode<{ quantity: int; }?>(rows(
+        "SELECT quantity FROM profile_holdings WHERE profile_id = ? AND symbol = ?", owner.id, symbol
+    )?[0])?;
+    const shares = position?.quantity ?? 0;
+    if (side == "buy" && owner.cashCents < total) fail InsufficientFunds(total, owner.cashCents);
+    if (side == "sell" && shares < quantity) fail InsufficientShares(symbol, quantity, shares);
+    if (side == "sell" && owner.cashCents > 9_007_199_254_740_991 - total) fail Rejected("Balance overflow");
+    if (side == "buy" && shares > 9_007_199_254_740_991 - quantity) fail Rejected("Quantity overflow");
+    const cash = side == "buy" ? owner.cashCents - total : owner.cashCents + total;
+    const remaining = side == "buy" ? shares + quantity : shares - quantity;
+    return { total, cash, remaining };
+}
+
+// Called only from a writer transaction. A rejected trade insert must also
+// undo both the holdings change and the balance change.
+task execute(owner: Account, id: string, side: Side, symbol: string, quantity: int, price: int): Fill ! LedgerError {
+    const { total, cash, remaining } = check(owner, side, symbol, quantity, price)?;
+    if (remaining == 0) {
+        run("DELETE FROM profile_holdings WHERE profile_id = ? AND symbol = ?", owner.id, symbol)?;
+    } else {
+        run(`INSERT INTO profile_holdings(profile_id, symbol, quantity) VALUES (?, ?, ?)
+            ON CONFLICT(profile_id, symbol) DO UPDATE SET quantity = excluded.quantity`, owner.id, symbol, remaining)?;
+    }
+    run("UPDATE profile_accounts SET cash_cents = ? WHERE profile_id = ?", cash, owner.id)?;
+    run(`INSERT INTO profile_trades(order_id, profile_id, symbol, side, quantity, price_cents)
+        VALUES (?, ?, ?, ?, ?, ?)`, id, owner.id, symbol, side, quantity, price)?;
+    run(`UPDATE orders SET status = 'filled', filled_price_cents = ?, cash_after_cents = ?, filled_at = ?
+        WHERE id = ?`, price, cash, Clock.now(), id)?;
+    return { side, symbol, quantity, priceCents: price, cashCents: cash, totalCents: total, replayed: false };
+}
+
+task record(profile: string, id: string, side: Side, symbol: string, quantity: int, price: int) {
+    const expires = Clock.now() + 120000;
+    run(`INSERT INTO orders(id, profile_id, side, symbol, quantity, quoted_price_cents, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`, id, profile, side, symbol, quantity, price, expires)?;
+    return expires;
+}
+
+export task prepare(user: UserId, side: Side, raw: string, quantity: int, price: Pricing) {
+    if (quantity < 1) fail Rejected("Invalid quantity");
+    atomic(task () => account(user)?)?;
+    const symbol = raw.trim().toUpperCase();
+    const cents = price(symbol, false)?;
+    return atomic(task () => {
+        const owner = account(user)?;
+        const estimate = check(owner, side, symbol, quantity, cents)?;
+        const id = randomUUID()?;
+        const expires = record(owner.id, id, side, symbol, quantity, cents)?;
+        return { id, expires, priceCents: cents, estimatedTotalCents: estimate.total,
+            cashAfterCents: estimate.cash, sharesAfter: estimate.remaining };
+    })?;
+}
+
+// Expiry is a committed state transition. Report Expired after COMMIT.
+task currentOrder(owner: Account, id: string) {
+    const item = owned(owner, id)?;
+    if (item.status == "filled") return item;
+    if (item.status != "pending") fail Rejected("Unavailable order");
+    if (item.expires <= Clock.now()) {
+        run("UPDATE orders SET status = 'expired' WHERE id = ?", id)?;
+        return none;
+    }
+    return item;
+}
+
+export task confirm(user: UserId, id: string, price: Pricing): Fill ! LedgerError {
+    const snapshot = atomic(task () => {
+        const owner = account(user)?;
+        return { owner, item: currentOrder(owner, id)? };
+    })?;
+    const initial = snapshot.item;
+    if (initial == none) fail Expired();
+    if (initial.status == "filled") return receipt(initial, snapshot.owner)?;
+    const cents = price(initial.symbol, true)?;
+    const fill = atomic(task () => {
+        const owner = account(user)?;
+        const item = currentOrder(owner, id)?;
+        if (item == none) return none;
+        if (item.status == "filled") return receipt(item, owner)?;
+        if (initial.profile != item.profile || initial.symbol != item.symbol ||
+            initial.side != item.side || initial.quantity != item.quantity) fail Rejected("Order changed");
+        return execute(owner, id, item.side, item.symbol, item.quantity, cents)?;
+    })?;
+    if (fill == none) fail Expired();
+    return fill;
+}
+
+export task cancel(user: UserId, id: string) {
+    atomic(task () => {
+        const item = owned(account(user)?, id)?;
+        if (item.status != "pending") fail Rejected("Unavailable order");
+        run("UPDATE orders SET status = 'cancelled' WHERE id = ?", id)?;
+    })?;
+}
+
+task immediate(owner: Account, id: string, side: Side, symbol: string, quantity: int, price: int) {
+    record(owner.id, id, side, symbol, quantity, price)?;
+    return execute(owner, id, side, symbol, quantity, price)?;
+}
+
+task previous(owner: Account, id: string, symbol: string, quantity: int) {
+    const existing = order(id)?;
+    if (existing == none) return none;
+    if (existing.profile != owner.id || existing.side != "buy" ||
+        existing.symbol != symbol || existing.quantity != quantity) fail Rejected("Conflicting request");
+    return receipt(existing, owner)?;
+}
+
+export task buy(user: UserId, id: string, symbol: string, quantity: int, price: Pricing) {
+    const replay = atomic(task () => previous(start(user)?, id, symbol, quantity)?)?;
+    if (replay != none) return replay;
+    const cents = price(symbol, false)?;
+    return atomic(task () => {
+        const owner = account(user)?;
+        const raced = previous(owner, id, symbol, quantity)?;
+        if (raced != none) return raced;
+        return immediate(owner, id, "buy", symbol, quantity, cents)?;
+    })?;
+}
+
+export task preview(user: UserId, price: Pricing) {
+    const book = portfolio(user, price)?;
+    if (book == none || book.partial || book.positions.length == 0) fail Rejected("Incomplete portfolio");
+    return atomic(task () => {
+        // The button also carries the owner's snowflake and expiry within 100 characters.
+        const id = randomBytes(12).toString("base64url")?;
+        const now = Clock.now();
+        run("DELETE FROM liquidation_reviews WHERE expires <= ?", now)?;
+        run("INSERT INTO liquidation_reviews VALUES (?, ?, ?, ?)", id, book.profileId, book.holdingsVersion, now + 120000)?;
+        return { id, book, expires: now + 120000 };
+    })?;
+}
+
+export task liquidate(user: UserId, id: string, price: Pricing) {
+    const review = atomic(task () => {
+        const owner = account(user)?;
+        const info = Schema.decode<{ version: string; expires: int; }?>(rows(
+            "SELECT version, expires FROM liquidation_reviews WHERE id = ? AND profile = ?", id, owner.id
+        )?[0])?;
+        if (info == none || info.expires <= Clock.now()) fail Rejected("Invalid review");
+        const items = holdings(owner.id)?;
+        if (items.length == 0 || version(items)? != info.version) fail Rejected("Holdings changed");
+        run("DELETE FROM liquidation_reviews WHERE id = ?", id)?;
+        return { profile: owner.id, info, items };
+    })?;
+    const sales = parallel(5) review.items.map(item => {
+        return { ...item, cents: price(item.symbol, true)? };
+    });
+    return atomic(task () => {
+        const owner = account(user)?;
+        if (review.info.expires <= Clock.now()) fail Expired();
+        if (owner.id != review.profile || version(holdings(owner.id)?)? != review.info.version)
+            fail Rejected("Holdings changed");
+        let cash = owner.cashCents;
+        const fills: Fill[] = [];
+        for (const sale of sales) {
+            const result = immediate({ ...owner, cashCents: cash }, randomUUID()?, "sell",
+                sale.symbol, sale.quantity, sale.cents)?;
+            cash = result.cashCents;
+            fills.push(result);
+        }
+        return { cashCents: cash, proceedsCents: cash - owner.cashCents, fills };
+    })?;
+}

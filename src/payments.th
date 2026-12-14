@@ -1,0 +1,94 @@
+import { randomUUID } from "node:crypto";
+import { Schema } from "schema";
+import { rows, run, atomic, Rejected, Expired, LedgerError, InsufficientFunds } from "./database.th";
+import { account } from "./accounts.th";
+
+export type Review = { id: string; cashAfterCents: int; note: string; expires: int; };
+export type Payment = {
+    toUserId: UserId; cents: int; note: string?; replayed: bool; senderCashCents: int;
+};
+type Intent = {
+    recipient: string; toUserId: UserId; cents: int; note: string?; status: string; expires: int; cash: int?;
+};
+
+// Parse decimal digits directly so even large balances never pass through
+// a floating-point dollar value.
+export fn parseCents(raw: string): int? {
+    const text = raw.trim();
+    if (!/^\d+(\.\d{1,2})?$/.test(text)) return none;
+    const [whole, fraction] = text.split(".");
+    const cents = int.parse((whole ?? "") + (fraction ?? "").padEnd(2, "0"));
+    return cents == none || cents <= 0 ? none : cents;
+}
+
+export task transfer(user: UserId, to: UserId, cents: int, note: string?) {
+    if (user == to || cents <= 0) fail Rejected("Invalid payment");
+    const text = (note ?? "").trim().slice(0, 200);
+    return atomic(task () => {
+        const sender = account(user)?;
+        const recipient = account(to)?;
+        if (sender.cashCents < cents) fail InsufficientFunds(cents, sender.cashCents);
+        const id = randomUUID()?;
+        const expires = Clock.now() + 120000;
+        run(`INSERT INTO transfer_intents(id, from_profile_id, to_profile_id, cents, note, expires_at)
+            VALUES (?, ?, ?, ?, NULLIF(?, ''), ?)`, id, sender.id, recipient.id, cents, text, expires)?;
+        return { id, cashAfterCents: sender.cashCents - cents, note: text, expires };
+    })?;
+}
+
+task intent(profile: string, id: string) {
+    const item = Schema.decode<Intent?>(rows(`
+        SELECT t.to_profile_id AS recipient, p.owner_user_id AS toUserId, t.cents, t.note,
+            t.status, t.expires_at AS expires, t.sender_cash_after_cents AS cash
+        FROM transfer_intents t JOIN profiles p ON t.to_profile_id = p.id
+        WHERE t.id = ? AND t.from_profile_id = ?
+    `, id, profile)?[0])?;
+    if (item == none) fail Rejected("Unknown payment");
+    return item;
+}
+
+export task cancelTransfer(user: UserId, id: string) {
+    atomic(task () => {
+        const sender = account(user)?;
+        const item = intent(sender.id, id)?;
+        if (item.status != "pending") fail Rejected("Unavailable payment");
+        run("UPDATE transfer_intents SET status = 'cancelled' WHERE id = ?", id)?;
+    })?;
+}
+
+task settle(user: UserId, id: string): Payment? ! LedgerError {
+    const sender = account(user)?;
+    const item = intent(sender.id, id)?;
+    const { cents, toUserId, note } = item;
+    if (item.status == "completed") {
+        const cash = item.cash;
+        if (cash == none) fail Rejected("Missing receipt");
+        return { cents, toUserId, note, replayed: true, senderCashCents: cash };
+    }
+    if (item.status != "pending") fail Rejected("Unavailable payment");
+    const now = Clock.now();
+    if (item.expires <= now) {
+        run("UPDATE transfer_intents SET status = 'expired' WHERE id = ?", id)?;
+        return none;
+    }
+    const recipient = account(toUserId)?;
+    if (recipient.id != item.recipient || user == toUserId || cents <= 0) fail Rejected("Invalid payment");
+    if (sender.cashCents < cents) fail InsufficientFunds(cents, sender.cashCents);
+    if (recipient.cashCents > 9_007_199_254_740_991 - cents) fail Rejected("Balance overflow");
+    const balance = sender.cashCents - cents;
+    const received = recipient.cashCents + cents;
+    run("UPDATE profile_accounts SET cash_cents = ? WHERE profile_id = ?", balance, sender.id)?;
+    run("UPDATE profile_accounts SET cash_cents = ? WHERE profile_id = ?", received, recipient.id)?;
+    run(`UPDATE transfer_intents SET status = 'completed', sender_cash_after_cents = ?, completed_at = ?
+        WHERE id = ?`, balance, now, id)?;
+    run(`INSERT INTO cash_movements(profile_id, kind, amount_cents, transfer_id, counterparty_user_id, note)
+        VALUES (?, 'transfer_sent', ?, ?, ?, NULLIF(?, '')), (?, 'transfer_received', ?, ?, ?, NULLIF(?, ''))`,
+        sender.id, -cents, id, toUserId, note ?? "", recipient.id, cents, id, user, note ?? "")?;
+    return { cents, toUserId, note, replayed: false, senderCashCents: balance };
+}
+
+export task pay(user: UserId, id: string) {
+    const result = atomic(task () => settle(user, id)?)?;
+    if (result == none) fail Expired();
+    return result;
+}

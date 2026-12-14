@@ -1,0 +1,265 @@
+import { expect, expectFailure, TestClock } from "testing";
+import { Schema } from "schema";
+import { Sql, SQLite, Storage, migrate, rows, run, atomic, Rejected, Expired, InsufficientFunds, InsufficientShares } from "./database.th";
+import { Ref, Queue } from "concurrency";
+import { Tasks, TimedOut } from "tasks";
+import * as exchange from "./exchange.th";
+import * as payments from "./payments.th";
+import { account, start, portfolio, leaderboard, activity } from "./accounts.th";
+import { randomUUID } from "node:crypto";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { unlinkSync } from "node:fs";
+import Database from "npm:better-sqlite3";
+import initial from "text:../migrations/0000_harsh_spot.sql";
+
+layer Memory implements Storage {
+    path() { return ":memory:"; }
+}
+
+task oldDatabase() {
+    const file = join(tmpdir()?, randomUUID()? + ".sqlite")?;
+    using db = new Database(file)?;
+    db.exec(initial)?;
+    db.exec(`
+        INSERT INTO accounts VALUES ('42', 900000, 123000);
+        INSERT INTO holdings VALUES ('42', 'AAPL', 2);
+        INSERT INTO trades VALUES (7, '42', 'AAPL', 'buy', 2, 5000, 124000);
+        CREATE TABLE __drizzle_migrations (id integer PRIMARY KEY, hash text NOT NULL, created_at numeric);
+        INSERT INTO __drizzle_migrations VALUES (1, 'legacy', 1781408775811);
+    `)?;
+    return file;
+}
+
+layer Upgrade implements Storage {
+    const file = oldDatabase()?;
+    path() { return file; }
+}
+
+@test("Upgrade the original schema and reconcile cash, shares and trades")
+@providers({ Sql: SQLite, Storage: Upgrade })
+task upgrade() {
+    migrate()?;
+    migrate()?;
+    expect(rows("SELECT cash_cents FROM profile_accounts")?).toEqual([{ cash_cents: 900000 }]);
+    expect(rows("SELECT quantity FROM profile_holdings")?).toEqual([{ quantity: 2 }]);
+    expect(rows("SELECT id FROM profile_trades")?).toEqual([{ id: 7 }]);
+    expect(rows("SELECT amount_cents FROM cash_movements WHERE kind = 'migration_adjustment'")?)
+        .toEqual([{ amount_cents: -90000 }]);
+    const storage = use Storage;
+    unlinkSync(storage.path()?)?;
+}
+
+@test("Rollback releases the writer for the next transaction")
+@providers({ Sql: SQLite, Storage: Memory })
+task rollback() {
+    migrate()?;
+    expectFailure(task () => atomic(task () => {
+        run("INSERT INTO users(discord_user_id) VALUES (?)", "1")?;
+        fail Rejected("abort");
+    })?).toEqual(Rejected("abort"));
+    const users = atomic(task () => rows("SELECT * FROM users")?)?;
+    expect(users.length).toEqual(0);
+}
+
+task price(symbol: string, fresh: bool) {
+    return fresh ? 20025 : 20000;
+}
+
+task trader(id: string) {
+    const user = Schema.decode<UserId>(id)?;
+    atomic(task () => start(user)?)?;
+    return user;
+}
+
+@test("Both confirmations reach the quote barrier, but only one debits cash")
+@providers({ Sql: SQLite, Storage: Memory })
+task confirmations() {
+    migrate()?;
+    const user = trader("1")?;
+    const order = exchange.prepare(user, "buy", " aapl ", 2, price)?;
+    const arrivals = Ref.make(0);
+    const release = Queue.bounded<bool>(1);
+    const race = task (symbol: string, fresh: bool) => {
+        expect(fresh).toEqual(true);
+        const n = arrivals.updateAndGet(i => i + 1);
+        if (n == 2) release.offer(true);
+        else release.take();
+        return price(symbol, fresh);
+    };
+    const { first, second } = parallel {
+        first: exchange.confirm(user, order.id, race)?,
+        second: exchange.confirm(user, order.id, race)?,
+    };
+    expect(first.replayed != second.replayed).toEqual(true);
+    expect(arrivals.get()).toEqual(2);
+    expect(first.cashCents).toEqual(959950);
+    expect(second.cashCents).toEqual(959950);
+    const sell = exchange.prepare(user, "sell", "AAPL", 1, price)?;
+    const slow = task (symbol: string, fresh: bool) => {
+        TestClock.advance(2m);
+        return price(symbol, fresh);
+    };
+    expectFailure(task () => exchange.confirm(user, sell.id, slow)?).toEqual(Expired());
+    expect(rows("SELECT status FROM orders WHERE id = ?", sell.id)?).toEqual([{ status: "expired" }]);
+    expect(rows("SELECT quantity FROM profile_trades")?).toEqual([{ quantity: 2 }]);
+    const book = portfolio(user, price)?;
+    if (book == none) fail Rejected("Missing account");
+    expect(book.cashCents).toEqual(959950);
+    expect(book.positions[0]?.quantity).toEqual(2);
+    expect(book.positions[0]?.costBasisCents).toEqual(40050);
+}
+
+@test("Timeout rolls back a partially applied transaction before another writer enters")
+@providers({ Sql: SQLite, Storage: Memory })
+task interrupted() {
+    migrate()?;
+    const begun = Queue.bounded<bool>(1);
+    const finished = Queue.bounded<bool>(1);
+    spawn {
+        const timeout = Tasks.timeout(1s, task () => atomic(task () => {
+            run("INSERT INTO users(discord_user_id) VALUES ('1')")?;
+            begun.offer(true);
+            Clock.sleep(1h);
+            return false;
+        })?) catch { TimedOut => true, _ => false };
+        finished.offer(timeout);
+    }
+    begun.take();
+    TestClock.advance(1s);
+    expect(finished.take()).toEqual(true);
+    const users = atomic(task () => rows("SELECT * FROM users")?)?;
+    expect(users.length).toEqual(0);
+}
+
+@test("Transfers parse exact decimal cents up to the safe integer limit")
+task amounts() {
+    expect(payments.parseCents(" 25.5 ")).toEqual(2550);
+    expect(payments.parseCents("0.01")).toEqual(1);
+    expect(payments.parseCents("90071992547409.91")).toEqual(9_007_199_254_740_991);
+    for (const text of ["-1", "0.00", "0.001", "1e2", "90071992547409.92", "nope"]) {
+        expect(payments.parseCents(text)).toEqual(none);
+    }
+}
+
+@test("Transfer ownership, expiry, cancellation, receipts and both sides of the journal")
+@providers({ Sql: SQLite, Storage: Memory })
+task cash() {
+    migrate()?;
+    const a = trader("1")?;
+    const b = trader("2")?;
+    expectFailure(task () => payments.transfer(a, a, 10, none)?).toEqual(Rejected("Invalid payment"));
+    const { id, cashAfterCents } = payments.transfer(a, b, 2500, "  Coffee  ")?;
+    expect(cashAfterCents).toEqual(997500);
+    expectFailure(task () => payments.pay(b, id)?).toEqual(Rejected("Unknown payment"));
+    const receipt = payments.pay(a, id)?;
+    expect(receipt.note).toEqual("Coffee");
+    expect(receipt.replayed).toEqual(false);
+    const cancelled = payments.transfer(a, b, 500, none)?;
+    payments.cancelTransfer(a, cancelled.id)?;
+    expectFailure(task () => payments.pay(a, cancelled.id)?).toEqual(Rejected("Unavailable payment"));
+    const late = payments.transfer(a, b, 300, none)?;
+    TestClock.advance(2m);
+    expectFailure(task () => payments.pay(a, late.id)?).toEqual(Expired());
+    const replay = payments.pay(a, id)?;
+    expect(replay.replayed).toEqual(true);
+    expect(replay.senderCashCents).toEqual(997500);
+    const sender = account(a)?;
+    const recipient = account(b)?;
+    expect(sender.cashCents + recipient.cashCents).toEqual(2000000);
+    const history = activity(a)?;
+    expect(history.length).toEqual(1);
+    expect(history[0]?.kind).toEqual("transfer_sent");
+    expect(activity(b)?[0]?.kind).toEqual("transfer_received");
+    run("UPDATE profile_accounts SET cash_cents = ? WHERE profile_id = ?", 9_007_199_254_740_991, recipient.id)?;
+    const overflow = payments.transfer(a, b, 1, none)?;
+    expectFailure(task () => payments.pay(a, overflow.id)?).toEqual(Rejected("Balance overflow"));
+    expect(rows("SELECT cash_cents FROM profile_accounts WHERE profile_id = ?", sender.id)?)
+        .toEqual([{ cash_cents: 997500 }]);
+}
+
+@test("Read-only lookup does not enroll; sales consume oldest shares first")
+@providers({ Sql: SQLite, Storage: Memory })
+task fifo() {
+    migrate()?;
+    const user = Schema.decode<UserId>("1")?;
+    expect(portfolio(user, price)?).toEqual(none);
+    expect(rows("SELECT * FROM users")?[0]).toEqual(none);
+    const low = task (s: string, fresh: bool) => 10000;
+    const high = task (s: string, fresh: bool) => 15000;
+    exchange.buy(user, "one", "AAPL", 2, low)?;
+    exchange.buy(user, "two", "AAPL", 1, high)?;
+    const sell = exchange.prepare(user, "sell", "AAPL", 1, high)?;
+    exchange.confirm(user, sell.id, high)?;
+    const book = portfolio(user, task (symbol: string, fresh: bool) => 12000)?;
+    if (book == none) fail Rejected("Missing portfolio");
+    expect(book.positions[0]?.costBasisCents).toEqual(25000);
+    expect(book.positions[0]?.gainLossCents).toEqual(-1000);
+    expectFailure(task () => exchange.prepare(user, "sell", "AAPL", 3, low)?)
+        .toEqual(InsufficientShares("AAPL", 3, 2));
+    expectFailure(task () => exchange.prepare(user, "buy", "AAPL", 101, low)?)
+        .toEqual(InsufficientFunds(1010000, 980000));
+    const history = activity(user)?;
+    expect(history.length).toEqual(3);
+}
+
+@test("A leaderboard snapshot stays consistent while a sale commits during pricing")
+@providers({ Sql: SQLite, Storage: Memory })
+task rankingSnapshot() {
+    migrate()?;
+    const user = trader("1")?;
+    exchange.buy(user, "one", "AAPL", 1, price)?;
+    const sell = exchange.prepare(user, "sell", "AAPL", 1, price)?;
+    const begun = Queue.bounded<bool>(1);
+    const finished = Queue.bounded<bool>(1);
+    const paused = task (symbol: string, fresh: bool) => {
+        begun.offer(true);
+        finished.take();
+        return price(symbol, fresh);
+    };
+    const { board, fill } = parallel {
+        board: leaderboard(paused)?,
+        fill: sellDuringQuote(user, sell.id, begun, finished)?,
+    };
+    expect(board[0]?.netWorthCents).toEqual(1000000);
+    expect(fill.cashCents).toEqual(1000025);
+    expect(leaderboard(price)?[0]?.netWorthCents).toEqual(1000025);
+}
+
+task sellDuringQuote(user: UserId, id: string, begun: Queue<bool>, finished: Queue<bool>) {
+    begun.take();
+    const fill = exchange.confirm(user, id, price)?;
+    finished.offer(true);
+    return fill;
+}
+
+@test("Liquidation rechecks holdings after pricing and cannot sell a partial basket")
+@providers({ Sql: SQLite, Storage: Memory })
+task liquidation() {
+    migrate()?;
+    const user = trader("1")?;
+    exchange.buy(user, "first", "AAPL", 2, price)?;
+    const review = exchange.preview(user, price)?;
+    const changed = task (symbol: string, fresh: bool) => {
+        // Commit another trade while the liquidation is outside the writer.
+        exchange.buy(user, "second", "MSFT", 1, price) catch { _ => fail Rejected("Purchase failed") };
+        return price(symbol, fresh);
+    };
+    expectFailure(task () => exchange.liquidate(user, review.id, changed)?)
+        .toEqual(Rejected("Holdings changed"));
+    const missing = task (symbol: string, fresh: bool) => {
+        if (symbol == "MSFT") fail Rejected("Unavailable");
+        return price(symbol, fresh);
+    };
+    const next = exchange.preview(user, price)?;
+    expectFailure(task () => exchange.liquidate(user, next.id, missing)?)
+        .toEqual(Rejected("Unavailable"));
+    expectFailure(task () => exchange.preview(user, missing)?)
+        .toEqual(Rejected("Incomplete portfolio"));
+    const book = portfolio(user, missing)?;
+    if (book == none) fail Rejected("Missing portfolio");
+    expect(book.partial).toEqual(true);
+    expect(book.netWorthCents).toEqual(980000);
+    const trades = activity(user)?;
+    expect(trades.length).toEqual(2);
+}

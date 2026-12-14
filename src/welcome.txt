@@ -1,0 +1,1 @@
+Trades use whole shares and fill as market orders at the latest available price. Your portfolio, completed trades, and global rank are public; order drafts and errors stay private.

@@ -1,0 +1,157 @@
+import sharp from "npm:sharp";
+import { Buffer } from "node:buffer";
+import { Bytes } from "bytes";
+import { PriceHistory, Quote } from "./prices.th";
+
+export task png(svg: string): Bytes ! UnknownError {
+    const input = Buffer.from(svg)?;
+    const output = sharp(input).png().toBuffer()?;
+    return Bytes.copy(output);
+}
+
+fn xml(text: string): string {
+    return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
+        .replaceAll("'", "&apos;").replaceAll('"', "&quot;");
+}
+
+fn amount(cents: int, currency: string): string {
+    const sign = cents < 0 ? "-" : "";
+    const value = cents < 0 ? -cents : cents;
+    const prefix = currency == "USD" ? "$" : `${xml(currency)} `;
+    const digits = `${value}`.padStart(3, "0");
+    const dollars = value >= 100_000 ? `${Math.round(value / 100)}` : digits.slice(0, -2);
+    let text = "";
+    for (let i = 0; i < dollars.length; i += 1) {
+        if (i > 0 && (dollars.length - i) % 3 == 0) text = text + ",";
+        text = text + (dollars[i] ?? "");
+    }
+    const fraction = value >= 100_000 ? "" : "." + digits.slice(-2);
+    return `${sign}${prefix}${text}${fraction}`;
+}
+
+fn percent(value: float, places: int): string {
+    return `${value.toFixed(places)}%`;
+}
+
+fn movement(quote: Quote): string {
+    const change = quote.changeCents;
+    if (change == none) return "Change unavailable";
+    const sign = change >= 0 ? "+" : "";
+    const delta = amount(change, quote.currency);
+    const rate = quote.changePercent ?? 0.0;
+    return `${sign}${delta} (${percent(rate, 2)})`;
+}
+
+// Format market timestamps in UTC regardless of the host's local time zone.
+fn timestamp(seconds: int?): string {
+    if (seconds == none || seconds < 0 || seconds >= 253_402_300_800) return "";
+    const date = DateTime.utcParts(seconds * 1000);
+    if (date == none) return "";
+    const mm = `${date.minute}`.padStart(2, "0");
+    const ss = `${date.second}`.padStart(2, "0");
+    const hour = date.hour % 12;
+    return ` · ${date.month}/${date.day}/${date.year}, ${hour == 0 ? 12 : hour}:${mm}:${ss} ${date.hour < 12 ? "AM" : "PM"} UTC`;
+}
+
+export fn stockSvg(history: PriceHistory): string {
+    const quote = history.quote;
+    const closes = history.points.map(point => point.closeCents);
+    const values = closes.length == 0 ? [quote.priceCents] : closes;
+    let low = values[0] ?? quote.priceCents;
+    let high = low;
+    for (const value of values) {
+        if (value < low) low = value;
+        if (value > high) high = value;
+    }
+    const padding = Math.max(1, Math.round((high * 1.0 - low) * 0.08));
+    const min = low - padding;
+    const max = high + padding;
+    const start = values.length == 1 ? 510 : 70;
+    let lastX: float = start;
+    let lastY: float = 225;
+    const line: string[] = [];
+    for (let i = 0; i < values.length; i += 1) {
+        const value = values[i] ?? quote.priceCents;
+        lastX = values.length == 1 ? start : 70 + i / (values.length - 1) * 880;
+        lastY = 345 - (value - min) / (max - min) * 240;
+        const command = i == 0 ? "M" : "L";
+        line.push(`${command}${lastX},${lastY}`);
+    }
+    const path = line.join(" ");
+    const accent = (quote.changeCents ?? 0) >= 0 ? "#3ba55d" : "#ed4245";
+    const grid: string[] = [];
+    for (let step = 0; step < 4; step += 1) {
+        const y = 105 + step * 80;
+        const value = int.from(Math.round(max - step / 3 * (max - min))) ?? high;
+        grid.push(`<line x1="70" x2="950" y1="${y}" y2="${y}" stroke="#2b2d31"/>
+            <text x="60" y="${y + 5}" text-anchor="end" fill="#80848e" font-size="13">${amount(value, quote.currency)}</text>`);
+    }
+    return `<svg width="1000" height="420" viewBox="0 0 1000 420" xmlns="http://www.w3.org/2000/svg" font-family="Arial, sans-serif">
+        <defs>
+            <linearGradient id="area" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0" stop-color="${accent}" stop-opacity="0.34"/>
+                <stop offset="1" stop-color="${accent}" stop-opacity="0.02"/>
+            </linearGradient>
+        </defs>
+        <rect width="1000" height="420" rx="22" fill="#111318"/>
+        <text x="48" y="51" fill="#f2f3f5" font-size="28" font-weight="700">${xml(quote.symbol)} · ${history.range}</text>
+        <text x="48" y="85" fill="#b5bac1" font-size="18">${movement(quote)}</text>
+        <text x="952" y="57" text-anchor="end" fill="#f2f3f5" font-size="34" font-weight="700">${amount(quote.priceCents, quote.currency)}</text>
+        ${grid.join("")}
+        <path d="${path} L${lastX},345 L${start},345 Z" fill="url(#area)"/>
+        <path d="${path}" fill="none" stroke="${accent}" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+        <circle cx="${lastX}" cy="${lastY}" r="6" fill="${accent}"/>
+        <text x="48" y="391" fill="#80848e" font-size="15">Prices from ${xml(history.source)}${timestamp(quote.asOf)}</text>
+    </svg>`;
+}
+
+export task renderStockChart(history: PriceHistory): Bytes ! UnknownError {
+    return png(stockSvg(history))?;
+}
+
+export type Portfolio = { positions: readonly { symbol: string; valueCents: int?; }[]; };
+
+export fn allocationSvg(portfolio: Portfolio): string {
+    const colors = ["#5865f2", "#3ba55d", "#faa61a", "#eb459e", "#00a8fc", "#9b84ee"];
+    const valued: { symbol: string; valueCents: int; }[] = [];
+    let total = 0;
+    for (const position of portfolio.positions) {
+        const value = position.valueCents;
+        if (value == none || value <= 0) continue;
+        valued.push({ symbol: position.symbol, valueCents: value });
+        total += value;
+    }
+    valued.sort((a, b) => b.valueCents - a.valueCents);
+    const circumference = 2 * Math.PI * 112;
+    let offset = 0.0;
+    const arcs: string[] = [];
+    const legend: string[] = [];
+    for (let i = 0; i < valued.length; i += 1) {
+        const position = valued[i];
+        if (position == none) continue;
+        const color = colors[i % colors.length] ?? "#5865f2";
+        const fraction = position.valueCents / total;
+        const length = fraction * circumference;
+        arcs.push(`<circle cx="205" cy="205" r="112" fill="none" stroke="${color}" stroke-width="44"
+            stroke-dasharray="${length} ${circumference - length}" stroke-dashoffset="${-offset}" transform="rotate(-90 205 205)"/>`);
+        offset += length;
+        if (i >= 6) continue;
+        const y = 105 + i * 46;
+        legend.push(`<rect x="430" y="${y - 15}" width="18" height="18" rx="5" fill="${color}"/>
+            <text x="464" y="${y}" fill="#f2f3f5" font-size="20" font-weight="700">${xml(position.symbol)}</text>
+            <text x="920" y="${y}" text-anchor="end" fill="#b5bac1" font-size="18">${amount(position.valueCents, "USD")} · ${percent(fraction * 100, 1)}</text>`);
+    }
+    return `<svg width="1000" height="410" viewBox="0 0 1000 410" xmlns="http://www.w3.org/2000/svg" font-family="Arial, sans-serif">
+        <rect width="1000" height="410" rx="22" fill="#111318"/>
+        <text x="48" y="52" fill="#f2f3f5" font-size="28" font-weight="700">Portfolio allocation</text>
+        <circle cx="205" cy="205" r="112" fill="none" stroke="#2b2d31" stroke-width="44"/>
+        ${arcs.join("")}
+        <text x="205" y="197" text-anchor="middle" fill="#b5bac1" font-size="16">HOLDINGS</text>
+        <text x="205" y="232" text-anchor="middle" fill="#f2f3f5" font-size="27" font-weight="700">${amount(total, "USD")}</text>
+        ${legend.join("")}
+    </svg>`;
+}
+
+export task renderPortfolioAllocation(portfolio: Portfolio): Bytes ! UnknownError {
+    return png(allocationSvg(portfolio))?;
+}

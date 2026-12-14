@@ -1,0 +1,241 @@
+import { Http } from "http";
+import { Schema, DecodeError } from "schema";
+import { Tasks } from "tasks";
+import { escape } from "node:querystring";
+
+export error PriceUnavailable(symbol: string);
+export error UnknownSymbol(symbol: string);
+
+export type HistoryRange = "1D" | "1W" | "1M" | "3M" | "1Y";
+export type SymbolSearchResult = { symbol: string; name: string; exchange: string?; };
+
+// Timestamps are Unix seconds, as supplied by Yahoo.
+export type Quote = {
+    symbol: string;
+    name: string?;
+    exchange: string?;
+    priceCents: int;
+    previousCloseCents: int?;
+    changeCents: int?;
+    changePercent: float?;
+    currency: string;
+    marketState: string?;
+    asOf: int?;
+};
+export type HistoryPoint = {
+    at: int;
+    openCents: int?;
+    highCents: int?;
+    lowCents: int?;
+    closeCents: int;
+    volume: int?;
+};
+export type PriceHistory = { range: HistoryRange; quote: Quote; points: HistoryPoint[]; source: string; };
+
+export fn normalize(symbol: string): string => symbol.trim().toUpperCase();
+
+// The rehearsal never falls through to the network, including for unpriced holdings.
+fn fixtures() => [
+    { symbol: "AAPL", cents: 20_000 },
+    { symbol: "MSFT", cents: 30_000 },
+    { symbol: "MAN", cents: 4_250 },
+];
+
+export task quote(symbol: string, fresh: bool): int ! PriceUnavailable {
+    const ticker = normalize(symbol);
+    const row = fixtures().find(item => item.symbol == ticker);
+    if (row == none) fail PriceUnavailable(ticker);
+    return row.cents + (fresh ? 25 : 0);
+}
+
+export fn search(query: string): string[] {
+    const prefix = normalize(query);
+    return fixtures().map(item => item.symbol).filter(s => s.startsWith(prefix));
+}
+
+// Each path ends at the review quote. Offsets are cents below that price.
+fn series(range: HistoryRange): { step: int; offsets: int[]; } {
+    if (range == "1D") return { step: 3600, offsets: [200, 250, 100, 0] };
+    if (range == "1W") return { step: 86_400, offsets: [1200, 450, 900, 0] };
+    if (range == "1M") return { step: 604_800, offsets: [350, 600, -100, 250, 0] };
+    if (range == "3M") return { step: 1_296_000, offsets: [800, 650, 980, 400, 150, 320, 0] };
+    return { step: 2_592_000, offsets: [1800, 1400, 1650, 950, 700, 900, 1200, 650, 300, 450, 200, -150, 0] };
+}
+
+export task history(symbol: string, range: HistoryRange, fresh: bool = false): PriceHistory ! PriceUnavailable {
+    const ticker = normalize(symbol);
+    const priceCents = quote(symbol, fresh)?;
+    const asOf = 1_767_974_400;
+    const { step, offsets } = series(range);
+    const points: HistoryPoint[] = [];
+    for (let i = 0; i < offsets.length; i += 1) {
+        points.push({
+            at: asOf - (offsets.length - 1 - i) * step, closeCents: priceCents - (offsets[i] ?? 0),
+            openCents: none, highCents: none, lowCents: none, volume: none,
+        });
+    }
+    return {
+        range, points, source: "Rehearsal prices",
+        quote: {
+            symbol: ticker, name: ticker, exchange: none, priceCents, currency: "USD", asOf,
+            previousCloseCents: none, changeCents: none, changePercent: none, marketState: none,
+        },
+    };
+}
+
+// Keep decoding independent of transport for recorded responses.
+type YahooMeta = {
+    symbol?: string;
+    longName?: string;
+    shortName?: string;
+    fullExchangeName?: string;
+    exchangeName?: string;
+    currency?: string;
+    marketState?: string;
+    regularMarketTime?: int;
+    regularMarketPrice?: float;
+    previousClose?: float;
+    chartPreviousClose?: float;
+};
+type Indicator = {
+    close: float?[];
+    open?: float?[];
+    high?: float?[];
+    low?: float?[];
+    volume?: float?[];
+};
+type YahooResult = {
+    meta: YahooMeta;
+    timestamp?: int[];
+    indicators?: { quote: Indicator[]; };
+};
+type ChartBody = { chart: { result: YahooResult[]?; }; };
+
+fn cents(value: float?): int? {
+    if (value == none) return none;
+    return int.from(Math.round(value * 100));
+}
+
+export task decodeHistory(symbol: string, range: HistoryRange, raw: unknown): PriceHistory ! PriceUnavailable | UnknownSymbol {
+    const ticker = normalize(symbol);
+    const body = Schema.decode<ChartBody>(raw) catch { DecodeError(_) => fail PriceUnavailable(ticker) };
+    const results = body.chart.result;
+    if (results == none) fail UnknownSymbol(ticker);
+    const result = results[0];
+    if (result == none) fail PriceUnavailable(ticker);
+    const meta = result.meta;
+    const indicators = result.indicators;
+    const indicator = indicators == none ? none : indicators.quote[0];
+    const empty: float?[] = [];
+    const closes = indicator?.close ?? empty;
+    const opens = indicator?.open ?? empty;
+    const highs = indicator?.high ?? empty;
+    const lows = indicator?.low ?? empty;
+    const volumes = indicator?.volume ?? empty;
+    const times = result.timestamp;
+    const points: HistoryPoint[] = [];
+    let latest = meta.regularMarketPrice;
+    let asOf = meta.regularMarketTime;
+    for (let i = 0; i < closes.length; i += 1) {
+        const close = closes[i];
+        if (close == none) continue;
+        latest = close;
+        const at = times == none ? none : times[i];
+        asOf = at ?? meta.regularMarketTime;
+        const closeCents = cents(close);
+        if (at == none || closeCents == none) continue;
+        const volume = volumes[i];
+        points.push({
+            at, closeCents, openCents: cents(opens[i]), highCents: cents(highs[i]),
+            lowCents: cents(lows[i]), volume: volume == none ? none : int.from(Math.round(volume)),
+        });
+    }
+    if (latest == none) fail UnknownSymbol(ticker);
+    const priceCents = cents(latest);
+    if (priceCents == none || priceCents <= 0) fail PriceUnavailable(ticker);
+    // A missing symbol is not evidence that Yahoo priced the requested security.
+    const returned = normalize(meta.symbol ?? "");
+    if (returned == "" || returned != ticker) fail PriceUnavailable(ticker);
+    const previous = cents(meta.previousClose ?? meta.chartPreviousClose);
+    const change = previous == none ? none : int.from(priceCents * 1.0 - previous);
+    const percent = change == none || previous == none || previous == 0 ? none : change / previous * 100;
+    return {
+        range, points, source: "Yahoo Finance",
+        quote: {
+            symbol: returned, name: meta.longName ?? meta.shortName,
+            exchange: meta.fullExchangeName ?? meta.exchangeName, priceCents,
+            previousCloseCents: previous, changeCents: change, changePercent: percent,
+            currency: meta.currency ?? "UNKNOWN", marketState: meta.marketState, asOf,
+        },
+    };
+}
+
+export fn rangeQuery(range: HistoryRange): { range: string; interval: string; } {
+    if (range == "1D") return { range: "1d", interval: "5m" };
+    if (range == "1W") return { range: "5d", interval: "30m" };
+    if (range == "1M") return { range: "1mo", interval: "1d" };
+    if (range == "3M") return { range: "3mo", interval: "1d" };
+    return { range: "1y", interval: "1wk" };
+}
+
+const agent = "Mozilla/5.0 (paper-trading-bot)";
+
+export task yahooHistory(symbol: string, range: HistoryRange): PriceHistory ! PriceUnavailable | UnknownSymbol {
+    const ticker = normalize(symbol);
+    const path = escape(ticker) catch { _ => fail PriceUnavailable(ticker) };
+    const query = rangeQuery(range);
+    const response = Tasks.timeout(10s, task () => Http.getJson<unknown>(
+        `https://query1.finance.yahoo.com/v8/finance/chart/${path}`, {
+            query: { interval: query.interval, range: query.range, includePrePost: true },
+            headers: { "User-Agent": agent },
+        })?) catch { _ => fail PriceUnavailable(ticker) };
+    const data = decodeHistory(ticker, range, response)?;
+    if (data.quote.currency != "USD") fail PriceUnavailable(ticker);
+    return data;
+}
+
+export task yahooQuote(symbol: string): Quote ! PriceUnavailable | UnknownSymbol {
+    const day = yahooHistory(symbol, "1D")?;
+    return day.quote;
+}
+
+type SearchRow = {
+    symbol: string;
+    quoteType?: string;
+    longname?: string;
+    shortname?: string;
+    exchange?: string;
+};
+
+export task decodeSearch(query: string, raw: unknown): SymbolSearchResult[] ! PriceUnavailable {
+    const body = Schema.decode<{ quotes: unknown[]; }>(raw) catch { DecodeError(_) => fail PriceUnavailable(query) };
+    const rows: SymbolSearchResult[] = [];
+    for (const item of body.quotes) {
+        const row = Schema.decode<SearchRow>(item) catch { DecodeError(_) => none };
+        if (row == none) continue;
+        const kind = row.quoteType ?? "";
+        if (kind != "" && kind != "EQUITY" && kind != "ETF" && kind != "INDEX") continue;
+        const symbol = normalize(row.symbol);
+        if (symbol == "") continue;
+        rows.push({ symbol, name: row.longname ?? row.shortname ?? symbol, exchange: row.exchange });
+        if (rows.length == 10) break;
+    }
+    return rows;
+}
+
+export task yahooSearch(raw: string): SymbolSearchResult[] ! PriceUnavailable {
+    const query = raw.trim();
+    if (query == "") return [
+        { symbol: "AAPL", name: "Apple Inc.", exchange: "Nasdaq" },
+        { symbol: "MSFT", name: "Microsoft Corporation", exchange: "Nasdaq" },
+        { symbol: "NVDA", name: "NVIDIA Corporation", exchange: "Nasdaq" },
+        { symbol: "AMZN", name: "Amazon.com, Inc.", exchange: "Nasdaq" },
+        { symbol: "GOOGL", name: "Alphabet Inc.", exchange: "Nasdaq" },
+    ];
+    const response = Tasks.timeout(2500ms, task () => Http.getJson<unknown>(
+        "https://query2.finance.yahoo.com/v1/finance/search", {
+            query: { q: query, quotesCount: 10, newsCount: 0 },
+            headers: { "User-Agent": agent },
+        })?) catch { _ => fail PriceUnavailable(query) };
+    return decodeSearch(query, response)?;
+}

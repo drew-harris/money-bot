@@ -1,0 +1,85 @@
+import { Trading, usd } from "./trading.th";
+import { blue, green, red, amber, notice, relative, Problem, checked } from "./views.th";
+import { parseCents } from "./payments.th";
+
+@menu(User)
+@name("Send cash")
+@contexts([Guild])
+command sendCash(ctx: Command, target: User) {
+    const trading = use Trading;
+    if (!trading.started(ctx.user.id)?) return ctx.reply({
+        content: "Start your portfolio with `/portfolio` before sending cash.", ephemeral: true,
+    });
+    if (!trading.started(target.id)?) return ctx.reply({
+        content: "That user has not started a paper-trading portfolio yet.", ephemeral: true,
+    });
+    if (target.id == ctx.user.id) return ctx.reply({ content: "You cannot send cash to yourself.", ephemeral: true });
+    ctx.showModal(Transfer.bind(target.id));
+} catch {
+    _ => ctx.reply({ content: "Could not check the portfolios.", ephemeral: true }),
+}
+
+@title("Send paper cash")
+modal Transfer(to: UserId) {
+    @field({ label: "Dollar amount", description: "Use at most two decimal places", placeholder: "25.00", minLength: 1, maxLength: 18 })
+    amount: string;
+    @field({ label: "Note", description: "Optional, shown on the public receipt", maxLength: 200 })
+    note?: string;
+
+    submit(ctx: ModalInteraction, fields) {
+        ctx.defer({ ephemeral: true });
+        const cents = parseCents(fields.amount);
+        if (cents == none) return ctx.edit(notice("Cannot continue", "Enter a positive dollar amount with no more than two decimal places.", red));
+        const trading = use Trading;
+        const review = checked(task () => trading.transfer(ctx.user.id, to, cents, fields.note)?)?;
+        const note = review.note == "" ? "" : `\n**Note**  ${review.note}`;
+        ctx.edit(UI.Layout { components: [UI.container({ accentColor: blue, children: [
+            UI.text(`# Review cash transfer
+Send **${usd(cents)}** to <@${to}>?
+
+**Cash after transfer**  ${usd(review.cashAfterCents)}${note}
+
+This transfer expires ${relative(review.expires)}.`),
+            UI.row([confirmTransfer.bind(review.id), cancelTransfer.bind(review.id)]),
+        ] })] });
+    } catch {
+        Problem(message) => ctx.edit(notice("Cannot continue", message, red)),
+    }
+}
+
+@label("Confirm transfer")
+@style(Success)
+button confirmTransfer(ctx: ButtonInteraction, id: string) {
+    ctx.deferUpdate();
+    const trading = use Trading;
+    const result = checked(task () => trading.pay(ctx.user.id, id)?)?;
+    if (result.replayed) return ctx.edit(notice("Transfer already complete", "This confirmation was already processed; no additional cash moved.", green));
+    const note = result.note ?? "";
+    const receipt = UI.Layout {
+        components: [UI.container({ accentColor: green, children: [
+            UI.text(`# Cash transferred
+<@${ctx.user.id}> sent **${usd(result.cents)}** to <@${result.toUserId}>.${note == "" ? "" : "\n> " + note}
+
+**Sender cash balance**  ${usd(result.senderCashCents)}`),
+        ] })],
+        allowedMentions: { users: [result.toUserId] },
+    };
+    ctx.tryFollowUp(receipt) catch {
+        DeliveryError => {
+            log.error(`Failed to publish transfer receipt: ${id}`);
+            return ctx.edit(notice("Transfer complete", "The cash moved, but its public receipt could not be posted.", amber));
+        },
+    };
+    ctx.edit(notice("Transfer complete", "A receipt was posted to the channel.", green));
+} catch {
+    Problem(message) => ctx.edit(notice("Action unavailable", message, red)),
+}
+
+@label("Cancel")
+button cancelTransfer(ctx: ButtonInteraction, id: string) {
+    const trading = use Trading;
+    checked(task () => trading.cancelTransfer(ctx.user.id, id)?)?;
+    ctx.update(notice("Transfer cancelled", "No cash moved."));
+} catch {
+    Problem(message) => ctx.reply({ content: message, ephemeral: true }),
+}

@@ -1,0 +1,81 @@
+import { Schema } from "schema";
+import { LedgerError, atomic, migrate } from "./database.th";
+import { Market } from "./market.th";
+import * as accounts from "./accounts.th";
+import * as exchange from "./exchange.th";
+import * as payments from "./payments.th";
+
+export type Book = accounts.Book;
+export type Rank = accounts.Rank;
+export type Side = exchange.Side;
+
+export service Trading {
+    started(user: UserId): bool ! LedgerError;
+    start(user: UserId): void ! LedgerError;
+    portfolio(user: UserId): Book? ! LedgerError;
+    leaderboard(): Rank[] ! LedgerError;
+    activity(user: UserId, offset: int): accounts.Activity[] ! LedgerError;
+    prepare(user: UserId, side: Side, symbol: string, quantity: int): exchange.Review ! LedgerError;
+    fill(user: UserId, id: string): exchange.Fill ! LedgerError;
+    cancel(user: UserId, id: string): void ! LedgerError;
+    transfer(user: UserId, to: UserId, cents: int, note: string?): payments.Review ! LedgerError;
+    pay(user: UserId, id: string): payments.Payment ! LedgerError;
+    cancelTransfer(user: UserId, id: string): void ! LedgerError;
+    preview(user: UserId): exchange.Liquidation ! LedgerError;
+    liquidate(user: UserId, id: string): exchange.Sale ! LedgerError;
+    man(user: UserId, request: MessageId): exchange.Purchase ! LedgerError;
+}
+
+task price(symbol: string, fresh: bool) {
+    const market = use Market;
+    return market.quote(symbol, fresh)?;
+}
+
+task initialize() {
+    migrate()?;
+    if (Env.get("MONEY_DEMO") != "1") return;
+    const seed = task (symbol: string, fresh: bool) => 20000;
+    for (const id of ["1", "42", "4", "5", "6", "7", "8", "9", "10", "11", "2"]) {
+        const user = Schema.decode<UserId>(id)?;
+        const missing = id == "2";
+        exchange.buy(user, `seed:${id}`, missing ? "MISSING" : "AAPL", missing ? 1 : 2, seed)?;
+    }
+    const empty = Schema.decode<UserId>("3")?;
+    atomic(task () => accounts.start(empty)?)?;
+}
+
+export layer Ledger implements Trading {
+    initialize()?;
+
+    start(user) { atomic(task () => accounts.start(user)?)?; }
+    started(user) { return atomic(task () => accounts.findAccount(user)? != none)?; }
+    portfolio(user) { return accounts.portfolio(user, price)?; }
+    leaderboard() { return accounts.leaderboard(price)?; }
+    activity(user, offset) { return accounts.activity(user, offset, 11)?; }
+    prepare(user, side, symbol, quantity) {
+        return exchange.prepare(user, side, symbol, quantity, price)?;
+    }
+    fill(user, id) { return exchange.confirm(user, id, price)?; }
+    cancel(user, id) { exchange.cancel(user, id)?; }
+    transfer(user, to, cents, note) { return payments.transfer(user, to, cents, note)?; }
+    pay(user, id) { return payments.pay(user, id)?; }
+    cancelTransfer(user, id) { payments.cancelTransfer(user, id)?; }
+    preview(user) { return exchange.preview(user, price)?; }
+    liquidate(user, id) { return exchange.liquidate(user, id, price)?; }
+    man(user, request) {
+        const fill = exchange.buy(user, `message:${request}`, "MAN", 1, price)?;
+        return { costCents: fill.totalCents, cashCents: fill.cashCents };
+    }
+}
+
+// Account balances and position values are nonnegative integer cents.
+export fn usd(cents: int): string {
+    const digits = `${cents}`.padStart(3, "0");
+    const dollars = digits.slice(0, -2);
+    let text = "";
+    for (let i = 0; i < dollars.length; i += 1) {
+        if (i > 0 && (dollars.length - i) % 3 == 0) text = text + ",";
+        text = text + (dollars[i] ?? "");
+    }
+    return `$${text}.${digits.slice(-2)}`;
+}

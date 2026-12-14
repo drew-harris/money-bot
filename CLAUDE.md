@@ -1,6 +1,6 @@
 # money-bot
 
-This is a Node.js Discord bot built with discord.js, Drizzle ORM, and SQLite.
+This Discord bot is written in Thermal. Keep application code and tests in `src/*.th`. `pnpm install --frozen-lockfile` builds the pinned Thermal toolchain. Check changes with `pnpm typecheck` and `pnpm test`.
 
 - Keep money values as integer cents.
 - Keep external price requests outside synchronous SQLite transactions.

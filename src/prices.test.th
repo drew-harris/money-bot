@@ -1,0 +1,108 @@
+import { expect, expectFailure } from "testing";
+import {
+    quote, search, history, PriceUnavailable, UnknownSymbol,
+    decodeHistory, decodeSearch, rangeQuery, yahooSearch,
+} from "./prices.th";
+
+@test("Only the three rehearsal tickers are priced, with a 25 cent execution premium")
+task fixturePrices() {
+    expect(search(" m ")).toEqual(["MSFT", "MAN"]);
+    expect(quote(" aapl ", false)?).toEqual(20_000);
+    expect(quote("AAPL", true)?).toEqual(20_025);
+    expect(quote("MSFT", false)?).toEqual(30_000);
+    expect(quote("MSFT", true)?).toEqual(30_025);
+    expect(quote("MAN", false)?).toEqual(4_250);
+    expect(quote("MAN", true)?).toEqual(4_275);
+    expectFailure(task () => quote("missing", true)?).toEqual(PriceUnavailable("MISSING"));
+    expectFailure(task () => history("MISSING", "1D")?).toEqual(PriceUnavailable("MISSING"));
+}
+
+@test("Every stock card range has a corresponding Yahoo interval")
+task ranges() {
+    expect(rangeQuery("1D")).toEqual({ range: "1d", interval: "5m" });
+    expect(rangeQuery("1W")).toEqual({ range: "5d", interval: "30m" });
+    expect(rangeQuery("1M")).toEqual({ range: "1mo", interval: "1d" });
+    expect(rangeQuery("3M")).toEqual({ range: "3mo", interval: "1d" });
+    expect(rangeQuery("1Y")).toEqual({ range: "1y", interval: "1wk" });
+}
+
+@test("The last nonempty close wins; missing samples do not shift OHLC or timestamps")
+task recordedChart() {
+    const data = decodeHistory(" aapl ", "1W", { chart: { result: [{
+        meta: {
+            symbol: "aapl", longName: "Apple Inc.", fullExchangeName: "NasdaqGS",
+            regularMarketPrice: 190.1, previousClose: 189, regularMarketTime: 100,
+            marketState: "REGULAR", currency: "USD",
+        },
+        timestamp: [100, 200, 300, 400],
+        indicators: { quote: [{
+            close: [190.2, none, 191.235, none], open: [189, none, 190],
+            high: [191, none, 192], low: [188, none, 189], volume: [1000, none, 2000],
+        }] },
+    }] } })?;
+    expect(data.range).toEqual("1W");
+    expect(data.quote).toEqual({
+        symbol: "AAPL", name: "Apple Inc.", exchange: "NasdaqGS", priceCents: 19_124,
+        previousCloseCents: 18_900, changeCents: 224, changePercent: 224 / 18_900 * 100,
+        marketState: "REGULAR", currency: "USD", asOf: 300,
+    });
+    expect(data.points.length).toEqual(2);
+    expect(data.points[1]).toEqual({
+        at: 300, openCents: 19_000, highCents: 19_200, lowCents: 18_900,
+        closeCents: 19_124, volume: 2000,
+    });
+}
+
+@test("A metadata-only quote remains usable without inventing history or currency")
+task fallback() {
+    const data = decodeHistory(" msft ", "1D", { chart: { result: [{
+        meta: { symbol: "MSFT", regularMarketPrice: 20.25, chartPreviousClose: 0, regularMarketTime: 123 },
+    }] } })?;
+    expect(data.quote.symbol).toEqual("MSFT");
+    expect(data.quote.priceCents).toEqual(2025);
+    expect(data.quote.asOf).toEqual(123);
+    expect(data.quote.currency).toEqual("UNKNOWN");
+    expect(data.quote.changePercent).toEqual(none);
+    expect(data.points.length).toEqual(0);
+}
+
+@test("Missing tickers differ from malformed payloads and invalid market prices")
+task invalidPrices() {
+    expectFailure(task () => decodeHistory("x", "1D", { chart: { result: none } })?).toEqual(UnknownSymbol("X"));
+    expectFailure(task () => decodeHistory("x", "1D", { chart: { result: [{ meta: {} }] } })?).toEqual(UnknownSymbol("X"));
+    expectFailure(task () => decodeHistory("x", "1D", { error: true })?).toEqual(PriceUnavailable("X"));
+    for (const price of [0, -1, 0.001, 100_000_000_000_000]) {
+        const body = { chart: { result: [{ meta: { symbol: "X", regularMarketPrice: price } }] } };
+        expectFailure(task () => decodeHistory("x", "1D", body)?).toEqual(PriceUnavailable("X"));
+    }
+    const bad = { meta: { symbol: "X", regularMarketPrice: 20 }, indicators: { quote: [{ close: ["21"] }] } };
+    expectFailure(task () => decodeHistory("x", "1D", { chart: { result: [bad] } })?).toEqual(PriceUnavailable("X"));
+}
+
+@test("A returned price must explicitly identify the requested symbol")
+task returnedTicker() {
+    for (const meta of [{ regularMarketPrice: 20, currency: "USD" },
+                        { symbol: "MSFT", regularMarketPrice: 20, currency: "USD" }]) {
+        const body = { chart: { result: [{ meta }] } };
+        expectFailure(task () => decodeHistory("AAPL", "1D", body)?).toEqual(PriceUnavailable("AAPL"));
+    }
+}
+
+@test("Search skips unsupported and malformed rows, and empty queries have local suggestions")
+task suggestions() {
+    const results = decodeSearch("apple", { quotes: [
+        { symbol: " aapl ", longname: "Apple Inc.", exchange: "NMS", quoteType: "EQUITY" },
+        { symbol: "BTC-USD", shortname: "Bitcoin", quoteType: "CRYPTOCURRENCY" },
+        { symbol: 123 }, none,
+        { symbol: "SPY", shortname: "S&P 500", quoteType: "ETF" },
+        { symbol: "^GSPC", quoteType: "INDEX" },
+    ] })?;
+    expect(results).toEqual([
+        { symbol: "AAPL", name: "Apple Inc.", exchange: "NMS" },
+        { symbol: "SPY", name: "S&P 500", exchange: none },
+        { symbol: "^GSPC", name: "^GSPC", exchange: none },
+    ]);
+    const popular = yahooSearch("  ")?;
+    expect(popular[0]?.symbol).toEqual("AAPL");
+    expectFailure(task () => decodeSearch("bad", { quotes: "nope" })?).toEqual(PriceUnavailable("bad"));
+}

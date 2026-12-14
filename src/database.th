@@ -1,0 +1,103 @@
+import Database from "npm:better-sqlite3";
+import { readMigrationFiles } from "npm:drizzle-orm/migrator";
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { Semaphore } from "concurrency";
+import { Tasks } from "tasks";
+import { Schema, DecodeError } from "schema";
+import migrationsFolder from "asset:../migrations";
+import { PriceUnavailable, UnknownSymbol } from "./prices.th";
+
+export error Rejected(reason: string);
+export error Expired;
+export error InsufficientFunds(need: int, have: int);
+export error InsufficientShares(symbol: string, want: int, have: int);
+export type LedgerError = UnknownError | DecodeError | Rejected | Expired | InsufficientFunds | InsufficientShares | PriceUnavailable | UnknownSymbol;
+
+type Parameter = string | int | UserId;
+export service Sql {
+    lock(): Semaphore;
+    exec(sql: string): void ! UnknownError;
+    run(sql: string, params: Parameter[]): void ! UnknownError;
+    all(sql: string, params: Parameter[]): unknown[] ! UnknownError;
+}
+
+export service Storage {
+    path(): string ! UnknownError;
+}
+
+task databasePath() {
+    // Demo accounts must never be written to an existing trader's ledger.
+    if (Env.get("MONEY_DEMO") == "1") return ":memory:";
+    const configured = Env.get("DATABASE_URL") ?? "data/money-bot.db";
+    const file = configured.startsWith("file:") ? fileURLToPath(configured)? : configured;
+    if (file == ":memory:") return file;
+    const path = file == "" ? "data/money-bot.db" : file;
+    mkdirSync(dirname(path)?, { recursive: true })?;
+    return path;
+}
+
+export layer Configured implements Storage {
+    path() { return databasePath()?; }
+}
+
+export layer SQLite implements Sql {
+    const storage = use Storage;
+    const path = storage.path()?;
+    using db = new Database(path)?;
+    db.pragma("busy_timeout = 5000")?;
+    db.pragma("foreign_keys = ON")?;
+    db.pragma("journal_mode = WAL")?;
+    const writer = Semaphore.make(1);
+    log.info(`Database ready: ${path}`);
+
+    lock() { return writer; }
+    exec(sql) { db.exec(sql)?; }
+    run(sql, params) { db.prepare(sql).run(params)?; }
+    all(sql, params) { return db.prepare(sql).all(params)?; }
+}
+
+// Every connection user goes through this permit. Keep network calls outside
+// the transaction and re-read the relevant rows after acquiring it.
+export task atomic<T>(work: task () => T ! LedgerError): T ! LedgerError {
+    const db = use Sql;
+    const lock = db.lock();
+    return lock.withPermit(task () => Tasks.transaction({
+        begin: task () => db.exec("BEGIN IMMEDIATE")?,
+        commit: task () => db.exec("COMMIT")?,
+        rollback: task () => db.exec("ROLLBACK")?,
+    }, work)?)?;
+}
+
+export task run(sql: string, ...params: Parameter[]) {
+    const db = use Sql;
+    db.run(sql, params)?;
+}
+
+export task rows(sql: string, ...params: Parameter[]) {
+    const db = use Sql;
+    return db.all(sql, params)?;
+}
+
+export task migrate() {
+    const files = readMigrationFiles({ migrationsFolder })?;
+    const db = use Sql;
+    atomic(task () => {
+        db.exec(`CREATE TABLE IF NOT EXISTS __drizzle_migrations (
+            id INTEGER PRIMARY KEY, hash TEXT NOT NULL, created_at NUMERIC
+        )`)?;
+        const last = Schema.decode<{ applied: int; }>(rows(
+            "SELECT COALESCE(MAX(created_at), 0) AS applied FROM __drizzle_migrations"
+        )?[0])?;
+        for (const file of files) {
+            if (file.folderMillis <= last.applied) continue;
+            const timestamp = Schema.decode<int>(file.folderMillis)?;
+            for (const statement of file.sql) { db.exec(statement)?; }
+            run("INSERT INTO __drizzle_migrations(hash, created_at) VALUES (?, ?)", file.hash, timestamp)?;
+        }
+        db.exec(`CREATE TEMP TABLE IF NOT EXISTS liquidation_reviews (
+            id TEXT PRIMARY KEY, profile TEXT NOT NULL, version TEXT NOT NULL, expires INTEGER NOT NULL
+        )`)?;
+    })?;
+}

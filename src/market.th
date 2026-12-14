@@ -1,0 +1,159 @@
+import { Bytes } from "bytes";
+import { Ref, Semaphore } from "concurrency";
+import {
+    HistoryRange, PriceHistory, Quote, PriceUnavailable, UnknownSymbol, SymbolSearchResult,
+    normalize, history, search, yahooHistory, yahooSearch,
+} from "./prices.th";
+import { Portfolio, allocationSvg, stockSvg, png } from "./charts.th";
+
+export error ChartUnavailable;
+export type StockChart = { quote: Quote; image: Bytes; };
+
+export service Market {
+    quote(symbol: string, fresh: bool): int ! PriceUnavailable | UnknownSymbol;
+    history(symbol: string, range: HistoryRange): PriceHistory ! PriceUnavailable | UnknownSymbol;
+    search(query: string): SymbolSearchResult[] ! PriceUnavailable;
+    stock(symbol: string, range: HistoryRange): StockChart ! PriceUnavailable | UnknownSymbol | ChartUnavailable;
+    allocation(portfolio: Portfolio): Bytes ! ChartUnavailable;
+}
+
+// Install a slot atomically, then run the loader under just that key's permit.
+// A completed miss is distinct from a pending load: existing waiters see the
+// same failure, while the next request can immediately install a new slot.
+type Slot<T> = {
+    key: string;
+    expires: int?;
+    gate: Semaphore;
+    result: Ref<{ value: T?; }?>;
+};
+type Cache<T> = { slots: Ref<Slot<T>[]>; limit: int?; };
+
+task cache<T>(limit: int?): Cache<T> {
+    const empty: Slot<T>[] = [];
+    return { slots: Ref.make(empty), limit };
+}
+
+fn valid(expires: int?, now: int): bool => expires == none || expires > now;
+
+task acquire<T>(store: Cache<T>, key: string, ttl: int?): Slot<T> {
+    const now = Clock.now();
+    const hit = store.slots.get().find(s => s.key == key && valid(s.expires, now));
+    if (hit != none) return hit;
+    const slot: Slot<T> = {
+        key, expires: ttl == none ? none : now + ttl, gate: Semaphore.make(1),
+        result: Ref.make<{ value: T?; }?>(none),
+    };
+    const slots = store.slots.updateAndGet(current => {
+        const active = current.filter(s => valid(s.expires, now));
+        if (active.find(s => s.key == key) != none) return active;
+        const next = [...active, slot];
+        const limit = store.limit;
+        return limit == none ? next : next.slice(-limit);
+    });
+    return slots.find(s => s.key == key) ?? slot;
+}
+
+task cached<T>(store: Cache<T>, key: string, ttl: int?, load: task () => T?, keep: ((item: T) => bool)? = none): T? {
+    const slot = acquire(store, key, ttl);
+    return slot.gate.withPermit(task () => {
+        const done = slot.result.get();
+        if (done != none) return done.value;
+        const value = load();
+        if (value == none || (keep != none && !keep(value))) store.slots.updateAndGet(rows => rows.filter(row => row != slot));
+        slot.result.set({ value });
+        return value;
+    });
+}
+
+type Load = task (symbol: string, range: HistoryRange, fresh: bool) => PriceHistory ! PriceUnavailable | UnknownSymbol;
+type Lookup = { history: PriceHistory?; };
+type Search = task (query: string) => SymbolSearchResult[] ! PriceUnavailable;
+type Render = task (svg: string) => Bytes ! UnknownError;
+
+// One application owns the three caches. Inject the I/O tasks so recorded feeds
+// can exercise the same TTLs, error handling and execution path as Yahoo.
+export task createMarket(load: Load, find: Search, render: Render) {
+    const histories = cache<Lookup>(none);
+    const searches = cache<SymbolSearchResult[]>(none);
+    const images = cache<Bytes>(100);
+
+    const read = task (raw: string, range: HistoryRange, fresh: bool) => {
+        const symbol = normalize(raw);
+        if (symbol == "") fail PriceUnavailable(symbol);
+        const fetch = task () => {
+            const data = load(symbol, range, fresh)?;
+            const price = data.quote;
+            if (price.symbol != symbol || price.currency != "USD" || price.priceCents <= 0) {
+                fail PriceUnavailable(symbol);
+            }
+            return data;
+        };
+        // A fill never consumes or overwrites the review's cached daily quote.
+        if (fresh) return fetch()?;
+        const ttl = range == "1D" ? 15_000 : 60_000;
+        const result = cached(histories, `${symbol}:${range}`, ttl, task () => {
+            const data = fetch() catch {
+                UnknownSymbol(_) => none,
+                PriceUnavailable(_) => { return none; },
+            };
+            return { history: data };
+        }, (item: Lookup) => item.history != none);
+        if (result == none) fail PriceUnavailable(symbol);
+        const data = result.history;
+        if (data == none) fail UnknownSymbol(symbol);
+        return data;
+    };
+
+    const suggestions = task (raw: string) => {
+        const query = raw.trim();
+        if (query == "") return find(query)?;
+        const matches = cached(searches, query.toLowerCase(), 300_000,
+            task () => find(query) catch { _ => none });
+        if (matches == none) fail PriceUnavailable(query);
+        return matches;
+    };
+
+    // Use the exact SVG as key so a revised historical point or timestamp
+    // invalidates a chart even if its final price is unchanged.
+    const image = task (svg: string) => {
+        const bytes = cached(images, svg, none, task () => render(svg) catch { _ => none });
+        if (bytes == none) fail ChartUnavailable();
+        return bytes;
+    };
+    return {
+        quote: task (symbol: string, fresh: bool) => {
+            const day = read(symbol, "1D", fresh)?;
+            return day.quote.priceCents;
+        },
+        history: task (symbol: string, range: HistoryRange) => read(symbol, range, false)?,
+        search: suggestions,
+        stock: task (symbol: string, range: HistoryRange) => {
+            const data = read(symbol, range, false)?;
+            return { quote: data.quote, image: image(stockSvg(data))? };
+        },
+        allocation: task (portfolio: Portfolio) => image(allocationSvg(portfolio))?,
+    };
+}
+
+task liveHistory(symbol: string, range: HistoryRange, fresh: bool): PriceHistory ! PriceUnavailable | UnknownSymbol {
+    return yahooHistory(symbol, range)?;
+}
+
+task demoSearch(query: string): SymbolSearchResult[] {
+    const matches: SymbolSearchResult[] = [];
+    for (const symbol of search(query)) {
+        matches.push({ symbol, name: symbol, exchange: none });
+    }
+    return matches;
+}
+
+export layer Prices implements Market {
+    const demo = Env.get("MONEY_DEMO") == "1";
+    const client = demo ? createMarket(history, demoSearch, png) : createMarket(liveHistory, yahooSearch, png);
+
+    quote(symbol, fresh) { return client.quote(symbol, fresh)?; }
+    history(symbol, range) { return client.history(symbol, range)?; }
+    search(query) { return client.search(query)?; }
+    stock(symbol, range) { return client.stock(symbol, range)?; }
+    allocation(portfolio) { return client.allocation(portfolio)?; }
+}

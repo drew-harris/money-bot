@@ -1,6 +1,9 @@
 node_modules
 .env
-*.tsbuildinfo
+.env.*
+!.env.example
+/.thermal/
+/dist/
 
 # SQLite database files
 data/
@@ -8,3 +11,5 @@ data/
 *.db-journal
 *.db-wal
 *.db-shm
+*.sqlite
+*.sqlite-*

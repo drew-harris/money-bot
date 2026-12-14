@@ -1,0 +1,48 @@
+import { LedgerError, Expired, Rejected, InsufficientFunds, InsufficientShares } from "./database.th";
+import { usd } from "./trading.th";
+import { PriceUnavailable, UnknownSymbol } from "./prices.th";
+
+export const blue = 0x5865f2;
+export const green = 0x3ba55d;
+export const red = 0xed4245;
+export const amber = 0xfaa61a;
+export const expired = "That review expired. Open a fresh one and confirm it again.";
+export const invalidQuantity = "Quantity must be a positive whole number of shares.";
+export const startFirst = "Start your portfolio with `/portfolio` before placing an order.";
+
+export fn accent(delta: int): int => delta > 0 ? green : delta < 0 ? red : blue;
+export fn signed(cents: int): string => cents < 0 ? `-${usd(-cents)}` : `+${usd(cents)}`;
+export fn relative(millis: int): string => `<t:${Math.floor(millis / 1000)}:R>`;
+export fn notice(title: string, body: string, accentColor: int = blue): UI.Layout {
+    return UI.Layout { components: [UI.container({ accentColor, children: [UI.text(`# ${title}\n${body}`)] })] };
+}
+
+export fn unavailable(symbol: string): string {
+    return `Market data for **${symbol}** is unavailable right now. Try again shortly.`;
+}
+
+export fn unknownTicker(symbol: string): string => `No supported market symbol matched **${symbol}**.`;
+
+fn rejection(reason: string): string {
+    if (reason == "No active account") return "Start your Main portfolio with `/portfolio` before using this action.";
+    if (reason == "Invalid quantity" || reason == "Invalid order size") return invalidQuantity;
+    if (reason == "Unknown order" || reason == "Unknown payment") return "That review does not belong to you or no longer exists.";
+    if (reason == "Unavailable order" || reason == "Unavailable payment" || reason == "Holdings changed") return "That review has already been completed or cancelled.";
+    if (reason == "Invalid review") return expired;
+    if (reason == "Incomplete portfolio") return "There are no fully priced positions to liquidate.";
+    return "Could not verify this action. Check your activity.";
+}
+
+// Translate ledger failures at the interaction boundary, including fresh-price failures.
+export error Problem(message: string);
+export task checked<T>(work: task () => T ! LedgerError): T ! Problem {
+    return work() catch {
+        InsufficientFunds(need, have) => fail Problem(`That requires **${usd(need)}**, but only **${usd(have)}** is available.`),
+        InsufficientShares(symbol, want, have) => fail Problem(`Only **${have} ${symbol}** share${have == 1 ? " is" : "s are"} available; this order needs ${want}.`),
+        Expired => fail Problem(expired),
+        PriceUnavailable(symbol) => fail Problem(unavailable(symbol)),
+        UnknownSymbol(symbol) => fail Problem(unknownTicker(symbol)),
+        Rejected(reason) => fail Problem(rejection(reason)),
+        _ => fail Problem("Could not verify this action. Check your activity."),
+    };
+}

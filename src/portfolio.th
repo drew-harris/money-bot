@@ -1,0 +1,304 @@
+import { Trading, Book, Rank, Side, usd } from "./trading.th";
+import { Activity, Position } from "./accounts.th";
+import { blue, red, accent, signed, relative, notice, checked, Problem, startFirst, expired } from "./views.th";
+import { Market } from "./market.th";
+import { stockCard, orderReview } from "./orders.th";
+import welcome from "text:./welcome.txt";
+
+@contexts([Guild, BotDM])
+@description("Open a trader's interactive portfolio")
+@defer()
+command portfolio(ctx: Command, @option("Trader whose portfolio to open") user?: User) {
+    const trader = user ?? ctx.user;
+    ctx.edit(openPortfolio(trader)?);
+} catch {
+    _ => ctx.edit("Portfolios are unavailable."),
+}
+
+@menu(User)
+@name("View portfolio")
+@contexts([Guild])
+@defer()
+command viewPortfolio(ctx: Command, target: User) {
+    ctx.edit(openPortfolio(target)?);
+} catch {
+    _ => ctx.edit("Portfolios are unavailable."),
+}
+
+@label("View portfolio")
+export button myPortfolio(ctx: ButtonInteraction) {
+    ctx.defer();
+    ctx.edit(openPortfolio(ctx.user)?);
+} catch {
+    _ => ctx.edit("Portfolios are unavailable."),
+}
+
+task openPortfolio(trader: User) {
+    const trading = use Trading;
+    const market = use Market;
+    const book = trading.portfolio(trader.id)?;
+    const chart = book != none && book.positions.length > 1
+        ? market.allocation(book) catch { _ => none } : none;
+    return portfolioCard(trader, book, chart);
+}
+
+fn performance(gain: int, basis: int): string {
+    const sign = gain < 0 ? "-" : "+";
+    const percent = basis == 0 ? "0.00%" : `${sign}${(Math.abs(gain) / basis * 100).toFixed(2)}%`;
+    return `${signed(gain)} (${percent})`;
+}
+
+fn shares(p: Position): string => `${p.quantity} share${p.quantity == 1 ? "" : "s"}`;
+fn valueOf(p: Position, fallback: string): string {
+    const value = p.valueCents;
+    return value == none ? fallback : usd(value);
+}
+
+fn header(user: User, text: string): UI.Section {
+    return UI.section({
+        children: [UI.text(text)],
+        thumbnail: UI.image(user.avatarUrl, { alt: `${user.username}'s Discord avatar` }),
+    });
+}
+
+fn portfolioCard(user: User, book: Book?, chart: Bytes?): UI.Layout {
+    const trader = user.id;
+    if (book == none) {
+        return UI.Layout { components: [UI.container({ accentColor: blue, children: [
+            header(user, `# Paper trading, without the paperwork\n<@${trader}>, start with **$10,000.00** in simulated cash and build a portfolio using current US market prices.`),
+            UI.text(welcome.trim()),
+            UI.row([startTrading.bind(trader), browse.bind()]),
+        ] })] };
+    }
+    const holdings = book.netWorthCents - book.cashCents;
+    let basis = 0;
+    for (const p of book.positions) { basis += p.costBasisCents; }
+    const gain = holdings - basis;
+    const positions = book.positions.slice(0, 10).map(p => {
+        const delta = p.gainLossCents;
+        const result = delta == none ? "return unavailable" : performance(delta, p.costBasisCents);
+        return `**${p.symbol}** · ${shares(p)} · ${valueOf(p, "price unavailable")}\n${result}`;
+    });
+    const more = book.positions.length - 10;
+    const extra = more > 0 ? `\n\n*${more} more positions available in the selector.*` : "";
+    const options = book.positions.slice(0, 25).map(p => ({
+        label: p.symbol, value: p.symbol, description: `${shares(p)} · ${valueOf(p, "unpriced")}`,
+    }));
+    const menu: UI.Row[] = [];
+    if (options.length > 0) menu.push(UI.row(inspect.bind().withOptions(options)));
+
+
+    
+    const images: UI.Image[] = [];
+    if (chart != none) {
+        const summary = book.positions.map(p => `${p.symbol} ${valueOf(p, "unpriced")}`).join(", ");
+        images.push(UI.image(UI.file(`portfolio-${book.profileId}.png`, chart),
+            { alt: `Allocation of ${book.profileName}: ${summary}`.slice(0, 1024) }));
+    }
+    const status = book.partial ? " · Some positions could not be priced" : "";
+    return UI.Layout { components: [UI.container({ accentColor: accent(gain), children: [
+        header(user, `# ${book.profileName} portfolio\n<@${trader}> · **${usd(book.netWorthCents)} net worth**${status}`),
+        UI.text(`**Cash**  ${usd(book.cashCents)}\n**Holdings**  ${usd(holdings)}\n**Total return**  ${performance(gain, basis)}`),
+        UI.text(positions.length == 0 ? "No positions yet. Open an order ticket or browse a stock to make the first trade." : positions.join("\n\n") + extra),
+        ...menu, ...images,
+        UI.row([newOrder.bind(), activity.bind(trader, 0), refresh.bind(trader), manage.bind(trader)]),
+    ] })] };
+}
+
+@label("Start trading")
+@style(Primary)
+button startTrading(ctx: ButtonInteraction, trader: UserId) {
+    if (ctx.user.id != trader) return ctx.reply({ content: "Only the trader named on that card can start it.", ephemeral: true });
+    ctx.deferUpdate();
+    const trading = use Trading;
+    trading.start(trader)?;
+    ctx.edit(openPortfolio(ctx.user)?);
+} catch {
+    _ => ctx.followUp({ content: "Could not open portfolio.", ephemeral: true }),
+}
+
+@label("Refresh")
+button refresh(ctx: ButtonInteraction, trader: UserId) {
+    ctx.deferUpdate();
+    const user = trader == ctx.user.id ? ctx.user : ctx.fetchUser(trader)?;
+    ctx.edit(openPortfolio(user)?);
+} catch {
+    _ => ctx.followUp({ content: "Could not refresh portfolio.", ephemeral: true }),
+}
+
+@placeholder("Inspect a position")
+select inspect(ctx: SelectInteraction, values: string[]) {
+    ctx.deferUpdate();
+    const symbol = values[0];
+    if (symbol != none) ctx.edit(stockCard(symbol, "1D")?);
+} catch {
+    Problem(message) => ctx.followUp({ content: message, ephemeral: true }),
+}
+
+@label("Browse a stock")
+button browse(ctx: ButtonInteraction) { ctx.showModal(StockSearch); }
+
+@title("Browse a stock")
+modal StockSearch {
+    @field({ label: "Ticker symbol", description: "For example: AAPL or MSFT", minLength: 1, maxLength: 20 })
+    symbol: string;
+    submit(ctx: ModalInteraction, fields) {
+        ctx.defer();
+        ctx.edit(stockCard(fields.symbol, "1D")?);
+    } catch {
+        Problem(message) => {
+            ctx.dismiss();
+            ctx.followUp({ content: message, ephemeral: true });
+        },
+    }
+}
+
+@label("New order")
+@style(Primary)
+button newOrder(ctx: ButtonInteraction) {
+    const trading = use Trading;
+    if (!trading.started(ctx.user.id)?) return ctx.reply({ content: startFirst, ephemeral: true });
+    ctx.showModal(Ticket);
+} catch {
+    _ => ctx.reply({ content: "Could not check your portfolio.", ephemeral: true }),
+}
+
+@title("New market order")
+modal Ticket {
+    @field({
+        label: "Order side",
+        description: "Choose whether to buy or sell shares",
+        options: [
+            { label: "Buy", value: "buy", description: "Spend cash to add shares", default: true },
+            { label: "Sell", value: "sell", description: "Sell shares for cash" },
+        ],
+    })
+    side: Side;
+    @field({ label: "Ticker symbol", description: "For example: AAPL or MSFT", minLength: 1, maxLength: 20 })
+    symbol: string;
+    @field({ label: "Quantity", description: "Whole shares only", placeholder: "1", minLength: 1, maxLength: 9 })
+    quantity: string;
+    submit(ctx: ModalInteraction, fields) {
+        ctx.defer({ ephemeral: true });
+        const quantity = /^\d+$/.test(fields.quantity) ? int.parse(fields.quantity) : none;
+        ctx.edit(orderReview(ctx.user.id, fields.side, fields.symbol, quantity ?? 0)?);
+    } catch {
+        Problem(message) => ctx.edit(notice("Cannot continue", message, red)),
+    }
+}
+
+fn activityLine(item: Activity): string {
+    const time = relative(item.createdAt);
+    if (item.kind == "trade") {
+        const action = item.side == "buy" ? "Bought" : "Sold";
+        return `**${action} ${item.quantity ?? 0} ${item.symbol ?? ""}** at ${usd(item.priceCents ?? 0)} · ${time}`;
+    }
+    const direction = item.kind == "transfer_sent" ? "Sent" : "Received";
+    const user = item.counterparty;
+    const name = user == none ? "" : ` <@${user}>`;
+    const note = item.note ?? "";
+    return `**${direction} ${usd(item.cents ?? 0)}**${name} · ${time}${note == "" ? "" : "\n> " + note}`;
+}
+
+@label("Activity")
+button activity(ctx: ButtonInteraction, trader: UserId, offset: int) {
+    ctx.deferUpdate();
+    const trading = use Trading;
+    const items = trading.activity(trader, offset)?;
+    const lines = items.slice(0, 10).map(activityLine);
+    ctx.edit(UI.Layout { components: [UI.container({ accentColor: blue, children: [
+        UI.text(`# <@${trader}>'s activity\n${items.length == 0 ? "No activity on this page." : lines.join("\n\n")}`),
+        UI.row([
+            activity.bind(trader, offset == 0 ? 0 : offset - 10).withLabel("Previous").withDisabled(offset == 0),
+            activity.bind(trader, offset + 10).withLabel("Next").withDisabled(items.length <= 10),
+            refresh.bind(trader).withLabel("Back to portfolio"),
+        ]),
+    ] })] });
+} catch {
+    _ => ctx.followUp({ content: "Could not load activity.", ephemeral: true }),
+}
+
+fn management(trader: UserId, book: Book, confirm: UI.Button, warning: string): UI.Layout {
+    const title = warning == "" ? "Manage portfolio" : "Confirm liquidation";
+    const lines = book.positions.map(p => `**${p.quantity} ${p.symbol}** · ${valueOf(p, "price unavailable")}`);
+    const positions = lines.length == 0 ? "There are no positions to liquidate." : lines.join("\n");
+    const partial = book.partial ? "\nSome positions cannot currently be priced, so liquidation is unavailable." : "";
+    return UI.Layout { components: [UI.container({ accentColor: red, children: [
+        UI.text(`# ${title}\n${positions}\n\n**Estimated proceeds**  ${usd(book.netWorthCents - book.cashCents)}${partial}${warning}`),
+        UI.row([confirm.withDisabled(book.partial || lines.length == 0), refresh.bind(trader).withLabel("Back")]),
+    ] })] };
+}
+
+@label("Manage")
+@style(Danger)
+button manage(ctx: ButtonInteraction, trader: UserId) {
+    if (ctx.user.id != trader) return ctx.reply({ content: "Only the portfolio owner can manage it.", ephemeral: true });
+    ctx.deferUpdate();
+    const trading = use Trading;
+    const book = trading.portfolio(trader)?;
+    if (book == none) return ctx.followUp({ content: "Start your Main portfolio with `/portfolio` before using this action.", ephemeral: true });
+    ctx.edit(management(trader, book, reviewSale.bind(trader), ""));
+} catch {
+    _ => ctx.followUp({ content: "Could not open portfolio.", ephemeral: true }),
+}
+
+@label("Liquidate portfolio")
+@style(Danger)
+button reviewSale(ctx: ButtonInteraction, trader: UserId) {
+    if (ctx.user.id != trader) return ctx.reply({ content: "Only the portfolio owner can do that.", ephemeral: true });
+    ctx.deferUpdate();
+    const trading = use Trading;
+    const review = checked(task () => trading.preview(trader)?)?;
+    const warning = `\n\nThis will immediately sell this exact set of positions using fresh market prices. Confirmation expires ${relative(review.expires)}.`;
+    ctx.edit(management(trader, review.book, sellAll.bind(trader, review.id, review.expires), warning));
+} catch {
+    Problem(message) => ctx.followUp({ content: message, ephemeral: true }),
+}
+
+@label("Sell every position")
+@style(Danger)
+button sellAll(ctx: ButtonInteraction, trader: UserId, id: string, expires: int) {
+    if (ctx.user.id != trader) return ctx.reply({ content: "Only the portfolio owner can do that.", ephemeral: true });
+    if (expires <= Clock.now()) return ctx.reply({ content: expired, ephemeral: true });
+    ctx.deferUpdate();
+    const trading = use Trading;
+    const sale = checked(task () => trading.liquidate(trader, id)?)?;
+    const details = sale.fills.map(f => `**${f.quantity} ${f.symbol}** at ${usd(f.priceCents)} · ${usd(f.totalCents)}`).join("\n");
+    ctx.edit(notice("Portfolio liquidated",
+        `<@${trader}> sold every position.\n\n${details}\n\n**Total proceeds**  ${usd(sale.proceedsCents)}\n**Cash balance**  ${usd(sale.cashCents)}`, red));
+} catch {
+    Problem(message) => ctx.followUp({ content: message, ephemeral: true }),
+}
+
+@contexts([Guild, BotDM])
+@description("Open the global paper-trading rankings")
+@defer()
+command leaderboard(ctx: Command) {
+    const trading = use Trading;
+    ctx.edit(rankings(trading.leaderboard()?, 0));
+} catch {
+    _ => ctx.edit("Rankings are unavailable."),
+}
+
+button boardPage(ctx: ButtonInteraction, page: int) {
+    ctx.deferUpdate();
+    const trading = use Trading;
+    ctx.edit(rankings(trading.leaderboard()?, page));
+} catch {
+    _ => ctx.followUp({ content: "Could not refresh rankings.", ephemeral: true }),
+}
+
+fn rankings(rows: Rank[], page: int): UI.Layout {
+    const offset = page * 10;
+    const lines = rows.slice(offset, offset + 10).map((row, i) =>
+        `**${offset + i + 1}.** <@${row.userId}> · **${usd(row.netWorthCents)}**${row.partial ? " estimated" : ""}`);
+    const board = lines.length == 0 ? "No ranked traders yet. Complete a trade to join the board." : lines.join("\n");
+    return UI.Layout { components: [UI.container({ accentColor: blue, children: [
+        UI.text(`# Global leaderboard\n${board}\n\nPage ${page + 1} · ${rows.length} ranked trader${rows.length == 1 ? "" : "s"}`),
+        UI.row([
+            boardPage.bind(page == 0 ? 0 : page - 1).withLabel("Previous").withDisabled(page == 0),
+            boardPage.bind(page + 1).withLabel("Next").withDisabled(offset + 10 >= rows.length),
+            myPortfolio.bind().withLabel("My portfolio"),
+        ]),
+    ] })] };
+}

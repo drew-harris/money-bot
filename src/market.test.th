@@ -1,0 +1,219 @@
+import { expect, expectFailure, TestClock } from "testing";
+import { Ref, Queue } from "concurrency";
+import { decodeHistory, history, HistoryRange, PriceUnavailable, UnknownSymbol, SymbolSearchResult } from "./prices.th";
+import { png, stockSvg, allocationSvg, renderStockChart, renderPortfolioAllocation } from "./charts.th";
+import { Market, Prices, createMarket, ChartUnavailable } from "./market.th";
+
+task noMatches(query: string): SymbolSearchResult[] {
+    return [];
+}
+
+@test("The Market layer provides suggestions and supports offline demo prices")
+@providers({ Market: Prices })
+task provider() {
+    const market = use Market;
+    const suggestions = market.search("")?;
+    expect(suggestions[0]?.symbol).toEqual("AAPL");
+    // Even when run in a configured deployment, this suite never contacts Yahoo.
+    if (Env.get("MONEY_DEMO") != "1") return;
+    expect(market.quote(" aapl ", false)?).toEqual(20_000);
+    expect(market.quote("AAPL", true)?).toEqual(20_025);
+    const chart = market.stock("aapl", "1D")?;
+    expect(chart.quote.priceCents).toEqual(20_000);
+    expect(chart.image.length > 1000).toEqual(true);
+    expectFailure(task () => market.quote("missing", false)?).toEqual(PriceUnavailable("MISSING"));
+}
+
+@test("Daily charts and reviews share 15 seconds; fresh fills bypass without refreshing the cache")
+task requestCache() {
+    const calls = Ref.make(0);
+    const load = task (symbol: string, range: HistoryRange, fresh: bool) => {
+        calls.updateAndGet(n => n + 1);
+        return history(symbol, range, fresh)?;
+    };
+    const market = createMarket(load, noMatches, png);
+    const day = market.stock(" aapl ", "1D")?;
+    expect(day.quote.priceCents).toEqual(20_000);
+    expect(market.quote("AAPL", false)?).toEqual(20_000);
+    expect(calls.get()).toEqual(1);
+    TestClock.advance(14999ms);
+    expect(market.quote("aapl", true)?).toEqual(20_025);
+    expect(market.quote("AAPL", false)?).toEqual(20_000);
+    expect(calls.get()).toEqual(2);
+    TestClock.advance(1ms);
+    expect(market.quote("AAPL", false)?).toEqual(20_000);
+    expect(calls.get()).toEqual(3);
+    market.history("AAPL", "1W")?;
+    market.history("MSFT", "1W")?;
+    market.history("AAPL", "1M")?;
+    TestClock.advance(59999ms);
+    market.history(" aapl ", "1W")?;
+    expect(calls.get()).toEqual(6);
+    TestClock.advance(1ms);
+    market.history("AAPL", "1W")?;
+    expect(calls.get()).toEqual(7);
+}
+
+@test("Search caches even empty results for five minutes and drops failures")
+task searchCache() {
+    const calls = Ref.make(0);
+    const find = task (query: string) => {
+        const n = calls.updateAndGet(i => i + 1);
+        if (n == 1) fail PriceUnavailable(query);
+        return noMatches(query);
+    };
+    const market = createMarket(history, find, png);
+    expectFailure(task () => market.search(" apple ")?).toEqual(PriceUnavailable("apple"));
+    market.search("apple")?;
+    TestClock.advance(299999ms);
+    market.search(" APPLE ")?;
+    expect(calls.get()).toEqual(2);
+    TestClock.advance(1ms);
+    market.search("Apple")?;
+    expect(calls.get()).toEqual(3);
+}
+
+@test("Concurrent reads coalesce by normalized key without blocking unrelated symbols")
+task concurrentQuotes() {
+    const calls = Ref.make(0);
+    const ready = Queue.bounded<int>(2);
+    const load = task (symbol: string, range: HistoryRange, fresh: bool) => {
+        calls.updateAndGet(n => n + 1);
+        if (symbol == "AAPL") Clock.sleep(1s);
+        return history(symbol, range, fresh)?;
+    };
+    const market = createMarket(load, noMatches, png);
+    spawn {
+        ready.offer(market.quote("aapl", false) catch { _ => 0 });
+    }
+    spawn {
+        ready.offer(market.quote(" AAPL ", false) catch { _ => 0 });
+    }
+    expect(market.quote("MSFT", false)?).toEqual(30_000);
+    TestClock.advance(1s);
+    expect(ready.take()).toEqual(20_000);
+    expect(ready.take()).toEqual(20_000);
+    expect(calls.get()).toEqual(2);
+}
+
+@test("Both review and execution reject mismatched, non-USD and nonpositive quotes")
+task validateQuotes() {
+    const day = history("AAPL", "1D")?;
+    const calls = Ref.make(0);
+    const load = task (symbol: string, range: HistoryRange, fresh: bool) => {
+        const n = calls.updateAndGet(i => i + 1);
+        if (n <= 2) return { ...day, quote: { ...day.quote, symbol: "MSFT" } };
+        if (n <= 4) return { ...day, quote: { ...day.quote, currency: "EUR" } };
+        if (n <= 6) return { ...day, quote: { ...day.quote, priceCents: 0 } };
+        return day;
+    };
+    const market = createMarket(load, noMatches, png);
+    for (let i = 0; i < 3; i += 1) {
+        expectFailure(task () => market.quote("AAPL", false)?).toEqual(PriceUnavailable("AAPL"));
+        expectFailure(task () => market.quote("AAPL", true)?).toEqual(PriceUnavailable("AAPL"));
+    }
+    expect(market.quote("AAPL", false)?).toEqual(20_000);
+    expect(calls.get()).toEqual(7);
+}
+
+@test("Missing symbols keep their own error and do not poison the next lookup")
+task absentTicker() {
+    const calls = Ref.make(0);
+    const load = task (symbol: string, range: HistoryRange, fresh: bool) => {
+        if (calls.updateAndGet(i => i + 1) == 1) fail UnknownSymbol(symbol);
+        return history(symbol, range, fresh)?;
+    };
+    const market = createMarket(load, noMatches, png);
+    expectFailure(task () => market.stock(" aapl ", "1D")?).toEqual(UnknownSymbol("AAPL"));
+    expect(market.quote("AAPL", false)?).toEqual(20_000);
+}
+
+@test("The shared 100-image FIFO reuses identical charts and retries failed renders")
+task chartCache() {
+    const output = renderStockChart(history("AAPL", "1D")?)?;
+    const renders = Ref.make(0);
+    const render = task (svg: string) => {
+        const n = renders.updateAndGet(i => i + 1);
+        if (n == 1) return png("invalid svg")?;
+        return output;
+    };
+    const market = createMarket(history, noMatches, render);
+    expectFailure(task () => market.stock("AAPL", "1D")?).toEqual(ChartUnavailable());
+    market.stock("AAPL", "1D")?;
+    TestClock.advance(15s);
+    market.stock("aapl", "1D")?;
+    expect(renders.get()).toEqual(2);
+    for (let i = 1; i <= 99; i += 1) {
+        market.allocation({ positions: [{ symbol: "AAPL", valueCents: i }] })?;
+    }
+    market.allocation({ positions: [{ symbol: "AAPL", valueCents: 99 }] })?;
+    market.stock("AAPL", "1D")?;
+    expect(renders.get()).toEqual(101);
+    market.stock("AAPL", "1W")?;
+    market.stock("AAPL", "1D")?;
+    expect(renders.get()).toEqual(103);
+}
+
+@test("All five rehearsal ranges produce a stock PNG for the displayed quote")
+task stockCharts() {
+    const ranges: HistoryRange[] = ["1D", "1W", "1M", "3M", "1Y"];
+    let priorSpan = 0;
+    for (const range of ranges) {
+        const data = history(" aapl ", range)?;
+        const last = data.points[data.points.length - 1];
+        expect(last?.closeCents).toEqual(data.quote.priceCents);
+        expect(last?.at).toEqual(data.quote.asOf);
+        const span = (last?.at ?? 0) - (data.points[0]?.at ?? 0);
+        expect(span > priorSpan).toEqual(true);
+        priorSpan = span;
+        const svg = stockSvg(data);
+        expect(svg).toContain(`AAPL · ${range}`);
+        expect(svg).toContain("$200.00");
+        expect(svg).toContain("Prices from Rehearsal prices · 1/9/2026, 4:00:00 PM UTC");
+        expect(svg).toContain(`cx="950"`);
+        const image = renderStockChart(data)?;
+        expect(image.length > 1000).toEqual(true);
+    }
+}
+
+@test("Missing points render a centered marker and falling prices show a signed loss")
+task singleQuote() {
+    const data = decodeHistory("A&B<TEST>", "1M", { chart: { result: [{
+        meta: { symbol: "A&B<TEST>", regularMarketPrice: 19.5, previousClose: 20, currency: "USD", regularMarketTime: 1_709_164_800 },
+    }] } })?;
+    const svg = stockSvg(data);
+    expect(svg).toContain("A&amp;B&lt;TEST&gt; · 1M");
+    expect(svg).toContain("-$0.50 (-2.50%)");
+    expect(svg).toContain(`cx="510" cy="225" r="6" fill="#ed4245"`);
+    expect(svg).toContain("Prices from Yahoo Finance · 2/29/2024, 12:00:00 AM UTC");
+    const image = renderStockChart(data)?;
+    expect(image.length > 1000).toEqual(true);
+}
+
+@test("Portfolio totals and legend use only priced positive holdings, largest first")
+task holdings() {
+    const portfolio = { positions: [
+        { symbol: "A&B", valueCents: 25_000 },
+        { symbol: "MISSING", valueCents: none },
+        { symbol: "ZERO", valueCents: 0 },
+        { symbol: "MSFT", valueCents: 75_000 },
+    ] };
+    const svg = allocationSvg(portfolio);
+    expect(svg).toContain(">$1,000</text>");
+    expect(svg).toContain(`y="105" fill="#f2f3f5" font-size="20" font-weight="700">MSFT</text>`);
+    expect(svg).toContain("$750.00 · 75.0%");
+    expect(svg).toContain("A&amp;B");
+    expect(svg).toContain("$250.00 · 25.0%");
+    expect(svg.includes("MISSING")).toEqual(false);
+    expect(svg.includes("ZERO")).toEqual(false);
+    const image = renderPortfolioAllocation(portfolio)?;
+    expect(image.length > 1000).toEqual(true);
+}
+
+@test("Unpriced portfolios render an empty ring without invalid percentages")
+task unpriced() {
+    const svg = allocationSvg({ positions: [{ symbol: "MISSING", valueCents: none }] });
+    expect(svg).toContain(">$0.00</text>");
+    expect(svg.includes("stroke-dasharray")).toEqual(false);
+    expect(svg.includes("NaN")).toEqual(false);
+}

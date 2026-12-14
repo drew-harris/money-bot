@@ -1,0 +1,35 @@
+import { Trading, Ledger, usd } from "./trading.th";
+import { Sql, SQLite, Storage, Configured, InsufficientFunds } from "./database.th";
+import { PriceUnavailable, UnknownSymbol } from "./prices.th";
+import { Market, Prices } from "./market.th";
+import "./portfolio.th";
+import "./orders.th";
+import "./transfers.th";
+
+bot Money {
+    token: env("DISCORD_BOT_TOKEN"),
+    intents: [Guilds, GuildMessages, DirectMessages, MessageContent],
+    providers: { Trading: Ledger, Sql: SQLite, Storage: Configured, Market: Prices },
+}
+
+event messageCreate(message: Message) {
+    if (message.author.bot || message.content.toLowerCase() != "man") return;
+    const trading = use Trading;
+    const fill = trading.man(message.author.id, message.id) catch {
+        InsufficientFunds(need, have) => {
+            return message.reply(`Not enough cash: that costs ${usd(need)} but you only have ${usd(have)}.`)?;
+        },
+        UnknownSymbol(symbol) => { return message.reply(`Couldn't find a stock with symbol **${symbol}**.`)?; },
+        PriceUnavailable(symbol) => { return message.reply(`Couldn't fetch a price for **${symbol}** right now. Try again shortly.`)?; },
+        _ => { return message.reply("Couldn't verify the order. Check your activity.")?; },
+    };
+    message.reply({ embeds: [UI.Embed {
+        title: "✅ Order filled",
+        description: `Bought **1** MAN @ ${usd(fill.costCents)}`,
+        color: 0x57f287,
+        fields: [
+            { name: "Total cost", value: usd(fill.costCents), inline: true },
+            { name: "Cash left", value: usd(fill.cashCents), inline: true },
+        ],
+    }] })?;
+}

@@ -1,0 +1,197 @@
+import { escape } from "node:querystring";
+import { Schema } from "schema";
+import { Tasks } from "tasks";
+import { HistoryRange, UnknownSymbol } from "./prices.th";
+import { Market } from "./market.th";
+import { Trading, Side, usd } from "./trading.th";
+import { red, green, amber, accent, signed, relative, checked, notice, Problem, startFirst, unavailable, unknownTicker } from "./views.th";
+import { myPortfolio } from "./portfolio.th";
+
+task suggestSymbols(ctx: Autocomplete, query: string): Choice<string>[] {
+    const market = use Market;
+    const results = Tasks.timeout(1800ms, task () => market.search(query)?) catch { _ => none };
+    if (results == none) {
+        const symbol = query.trim().toUpperCase().slice(0, 100);
+        if (symbol == "") return [];
+        return [{ name: symbol, value: symbol }];
+    }
+    return results.filter(row => row.symbol.length <= 100).slice(0, 25).map(row => ({
+        name: `${row.symbol} · ${row.name}`.slice(0, 100),
+        value: row.symbol,
+    }));
+}
+
+export task stockCard(raw: string, range: HistoryRange) {
+    const market = use Market;
+    const data = market.stock(raw, range) catch {
+        UnknownSymbol(ticker) => fail Problem(unknownTicker(ticker)),
+        _ => fail Problem(unavailable(raw.trim().toUpperCase())),
+    };
+    const quote = data.quote;
+    const symbol = quote.symbol;
+    const path = escape(symbol) catch { _ => fail Problem(unavailable(symbol)) };
+    const url = Schema.decode<URL>(`https://finance.yahoo.com/quote/${path}/`) catch { _ => fail Problem(unavailable(symbol)) };
+    const menu = changeRange.bind(symbol).withPlaceholder(`Chart range: ${range}`).withOptions([
+        { label: "1D", value: "1D", default: range == "1D" },
+        { label: "1W", value: "1W", default: range == "1W" },
+        { label: "1M", value: "1M", default: range == "1M" },
+        { label: "3M", value: "3M", default: range == "3M" },
+        { label: "1Y", value: "1Y", default: range == "1Y" },
+    ]);
+    const change = quote.changeCents;
+    const percent = (quote.changePercent ?? 0.0).toFixed(2);
+    const movement = change == none ? "" : ` · ${signed(change)} (${percent}%)`;
+    const parts = [quote.exchange ?? "", quote.marketState ?? ""].filter(part => part != "");
+    const details = parts.length == 0 ? "Market details unavailable" : parts.join(" · ");
+    const asOf = quote.asOf ?? (int.from(Math.floor(Clock.now() / 1000)) ?? 0);
+    const price = usd(quote.priceCents);
+    const alt = change == none ? "" : `, ${signed(change)} over the previous close`;
+    const name = /^[A-Za-z0-9_.-]+$/.test(symbol) ? symbol : "stock";
+    return UI.Layout { components: [UI.container({ accentColor: accent(change ?? 0), children: [
+        UI.text(`# ${symbol} · ${quote.name ?? "Market quote"}\n**${price} ${quote.currency}**${movement}\n${details} · Updated <t:${asOf}:R>`),
+        UI.image(UI.file(`chart-${name}-${range}.png`, data.image), { alt: `${range} price chart for ${symbol}, currently ${price}${alt}` }),
+        UI.row(menu),
+        UI.row([
+            openOrder.bind("buy", symbol).withLabel("Buy").withStyle("Success"),
+            openOrder.bind("sell", symbol).withLabel("Sell").withStyle("Danger"),
+            UI.link("Yahoo Finance", url),
+        ]),
+    ] })] };
+}
+
+@label("View stock")
+button viewStock(ctx: ButtonInteraction, symbol: string) {
+    ctx.defer();
+    ctx.edit(stockCard(symbol, "1D")?);
+} catch {
+    Problem(message) => {
+        ctx.dismiss();
+        ctx.followUp({ content: message, ephemeral: true });
+    },
+}
+
+@contexts([Guild, BotDM])
+@description("Open a live stock quote and interactive chart")
+@defer()
+command stock(ctx: Command,
+    @option({ description: "Company name or ticker symbol", autocomplete: suggestSymbols }) symbol: string,
+) {
+    ctx.edit(stockCard(symbol, "1D")?);
+} catch {
+    Problem(message) => {
+        ctx.dismiss();
+        ctx.followUp({ content: message, ephemeral: true });
+    },
+}
+
+@placeholder("Chart range")
+select changeRange(ctx: SelectInteraction, values: HistoryRange[], symbol: string) {
+    const range = values[0];
+    ctx.deferUpdate();
+    if (range == none) return;
+    ctx.edit(stockCard(symbol, range)?);
+} catch {
+    Problem(message) => ctx.followUp({ content: message, ephemeral: true }),
+}
+
+button openOrder(ctx: ButtonInteraction, side: Side, symbol: string) {
+    const trading = use Trading;
+    if (!trading.started(ctx.user.id)?) return ctx.reply({ content: startFirst, ephemeral: true });
+    ctx.showModal(Order.bind(side, symbol));
+} catch {
+    _ => ctx.reply({ content: "Could not check your portfolio.", ephemeral: true }),
+}
+
+@title("New market order")
+modal Order(side: Side, symbol: string) {
+    @field({ label: "Quantity", description: "Whole shares only", placeholder: "1", minLength: 1, maxLength: 9 })
+    quantity: string;
+
+    submit(ctx: ModalInteraction, fields) {
+        ctx.defer({ ephemeral: true });
+        const quantity = /^\d+$/.test(fields.quantity) ? int.parse(fields.quantity) : none;
+        ctx.edit(orderReview(ctx.user.id, side, symbol, quantity ?? 0)?);
+    } catch {
+        Problem(message) => ctx.edit(notice("Cannot continue", message, red)),
+    }
+}
+
+@description("Prepare a market order for review")
+@contexts([Guild, BotDM])
+group trade {
+    @description("Buy shares at the latest market price")
+    @defer({ ephemeral: true })
+    command buy(ctx: Command,
+        @option({ description: "Company name or ticker symbol", autocomplete: suggestSymbols }) symbol: string,
+        @option({ description: "Whole number of shares", min: 1 }) quantity: int,
+    ) {
+        ctx.edit(orderReview(ctx.user.id, "buy", symbol, quantity)?);
+    } catch {
+        Problem(message) => ctx.edit(notice("Cannot prepare order", message, red)),
+    }
+
+    @description("Sell shares at the latest market price")
+    @defer({ ephemeral: true })
+    command sell(ctx: Command,
+        @option({ description: "Company name or ticker symbol", autocomplete: suggestSymbols }) symbol: string,
+        @option({ description: "Whole number of shares", min: 1 }) quantity: int,
+    ) {
+        ctx.edit(orderReview(ctx.user.id, "sell", symbol, quantity)?);
+    } catch {
+        Problem(message) => ctx.edit(notice("Cannot prepare order", message, red)),
+    }
+}
+
+export task orderReview(actor: UserId, side: Side, raw: string, quantity: int) {
+    const symbol = raw.trim().toUpperCase();
+    const trading = use Trading;
+    const review = checked(task () => trading.prepare(actor, side, symbol, quantity)?)?;
+    const buy = side == "buy";
+    const confirm = confirmOrder.bind(review.id);
+    return UI.Layout { components: [UI.container({ accentColor: buy ? green : red, children: [
+        UI.text(`# Review ${side} order
+**${buy ? "Buy" : "Sell"} ${quantity} ${symbol}** at an estimated **${usd(review.priceCents)} per share**
+
+**Estimated total**  ${usd(review.estimatedTotalCents)}
+**Cash after fill**  ${usd(review.cashAfterCents)}
+**Shares after fill**  ${review.sharesAfter}
+
+This market order uses a fresh price when confirmed and expires ${relative(review.expires)}.`),
+        UI.row([buy ? confirm.withStyle("Success") : confirm.withStyle("Danger"), cancelOrder.bind(review.id)]),
+    ] })] };
+}
+
+@label("Confirm order")
+button confirmOrder(ctx: ButtonInteraction, id: string) {
+    ctx.deferUpdate();
+    const trading = use Trading;
+    const fill = checked(task () => trading.fill(ctx.user.id, id)?)?;
+    if (fill.replayed) return ctx.edit(notice("Order already filled", "This confirmation was already processed; no second trade was placed.", green));
+    const buy = fill.side == "buy";
+    const receipt = UI.Layout { components: [UI.container({ accentColor: buy ? green : red, children: [
+        UI.text(`# Order filled
+<@${ctx.user.id}> ${buy ? "bought" : "sold"} **${fill.quantity} ${fill.symbol}** at **${usd(fill.priceCents)}** per share.
+
+**${buy ? "Total cost" : "Proceeds"}**  ${usd(fill.totalCents)}
+**Cash balance**  ${usd(fill.cashCents)}`),
+        UI.row([viewStock.bind(fill.symbol), myPortfolio.bind()]),
+    ] })] };
+    ctx.tryFollowUp(receipt) catch {
+        DeliveryError => {
+            log.error(`Failed to publish filled order receipt: ${id}`);
+            return ctx.edit(notice("Order filled", "The trade completed, but its public receipt could not be posted.", amber));
+        },
+    };
+    ctx.edit(notice("Order filled", "A receipt was posted to the channel.", green));
+} catch {
+    Problem(message) => ctx.edit(notice("Action unavailable", message, red)),
+}
+
+@label("Cancel")
+button cancelOrder(ctx: ButtonInteraction, id: string) {
+    const trading = use Trading;
+    checked(task () => trading.cancel(ctx.user.id, id)?)?;
+    ctx.update(notice("Order cancelled", "No shares or cash moved."));
+} catch {
+    Problem(message) => ctx.reply({ content: message, ephemeral: true }),
+}

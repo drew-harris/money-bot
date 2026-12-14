@@ -1,9 +1,19 @@
 services:
   money-bot:
-    build: .
+    build:
+      context: .
+      target: production
     restart: unless-stopped
     environment:
       DISCORD_BOT_TOKEN:
-      DISCORD_CLIENT_ID:
     volumes:
       - ./data:/app/data
+  tools:
+    profiles: [tools]
+    build:
+      context: .
+      target: tools
+    environment:
+      DISCORD_BOT_TOKEN:
+    entrypoint: ["pnpm"]
+    command: ["commands"]

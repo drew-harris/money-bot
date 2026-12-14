@@ -1,0 +1,171 @@
+import { randomUUID, createHash } from "node:crypto";
+import { Schema } from "schema";
+import { rows, run, atomic, Rejected, LedgerError } from "./database.th";
+
+import { PriceUnavailable, UnknownSymbol } from "./prices.th";
+
+export type Pricing = task (symbol: string, fresh: bool) => int ! Rejected | PriceUnavailable | UnknownSymbol;
+export type Account = { id: string; name: string; userId: UserId; cashCents: int; };
+export type Holding = { symbol: string; quantity: int; };
+export type Position = Holding & {
+    costBasisCents: int; priceCents: int?; valueCents: int?; gainLossCents: int?;
+};
+export type Book = {
+    profileId: string; profileName: string; holdingsVersion: string;
+    cashCents: int; netWorthCents: int; partial: bool; positions: Position[];
+};
+export type Rank = { userId: UserId; netWorthCents: int; partial: bool; };
+type Buy = Holding & { priceCents: int; };
+
+// The caller holds the connection permit for the lifetime of a snapshot.
+export task findAccount(user: UserId) {
+    return Schema.decode<Account?>(rows(`
+        SELECT p.id, p.name, p.owner_user_id AS userId, a.cash_cents AS cashCents
+        FROM users u JOIN profiles p ON u.active_profile_id = p.id
+        JOIN profile_accounts a ON a.profile_id = p.id
+        WHERE u.discord_user_id = ? AND p.owner_user_id = u.discord_user_id AND p.status = 'active'
+    `, user)?[0])?;
+}
+
+export task account(user: UserId) {
+    const found = findAccount(user)?;
+    if (found == none) fail Rejected("No active account");
+    return found;
+}
+
+export task start(user: UserId) {
+    const existing = findAccount(user)?;
+    if (existing != none) return existing;
+    const id = randomUUID()?;
+    run("INSERT OR IGNORE INTO users(discord_user_id) VALUES (?)", user)?;
+    run("UPDATE users SET active_profile_id = ? WHERE discord_user_id = ? AND active_profile_id IS NULL", id, user)?;
+    run("INSERT INTO profiles(id, owner_user_id) VALUES (?, ?)", id, user)?;
+    run("INSERT INTO profile_accounts(profile_id) VALUES (?)", id)?;
+    run("INSERT INTO cash_movements(profile_id, kind, amount_cents) VALUES (?, 'starting_cash', 1000000)", id)?;
+    return account(user)?;
+}
+
+export task holdings(profile: string) {
+    return Schema.decode<Holding[]>(rows(
+        "SELECT symbol, quantity FROM profile_holdings WHERE profile_id = ? ORDER BY symbol", profile
+    )?)?;
+}
+
+export task version(items: Holding[]) {
+    const text = items.map(h => `${h.symbol.length}:${h.symbol}:${h.quantity}`).join("|");
+    return createHash("sha256").update(text).digest("hex")?;
+}
+
+// FIFO sales leave the newest purchases in the book. Never silently price
+// a position whose purchase history cannot explain its quantity.
+task costBasis(holding: Holding, buys: Buy[]) {
+    let remaining = holding.quantity;
+    let cost = 0;
+    for (const buy of buys) {
+        if (buy.symbol != holding.symbol) continue;
+        const quantity = remaining < buy.quantity ? remaining : buy.quantity;
+        cost += quantity * buy.priceCents;
+        remaining -= quantity;
+        if (remaining == 0) return cost;
+    }
+    fail Rejected("Incomplete purchase history");
+}
+
+task snapshot(user: UserId) {
+    const owner = findAccount(user)?;
+    if (owner == none) return none;
+    const items = holdings(owner.id)?;
+    const buys = Schema.decode<Buy[]>(rows(`
+        SELECT symbol, quantity, price_cents AS priceCents FROM profile_trades
+        WHERE profile_id = ? AND side = 'buy' ORDER BY id DESC
+    `, owner.id)?)?;
+    return { owner, items, buys };
+}
+
+export task portfolio(user: UserId, price: Pricing): Book? ! LedgerError {
+    const data = atomic(task () => snapshot(user)?)?;
+    if (data == none) return none;
+    const positions: Position[] = [];
+    let total = data.owner.cashCents;
+    let partial = false;
+    const values = parallel(5) data.items.map(item => {
+        return price(item.symbol, false) catch { _ => none };
+    });
+    for (const item of data.items) {
+        const cost = costBasis(item, data.buys)?;
+        const cents = values[positions.length];
+        const value = cents == none ? none : cents * item.quantity;
+        if (value == none) partial = true;
+        total += value ?? 0;
+        positions.push({ ...item, costBasisCents: cost, priceCents: cents,
+            valueCents: value, gainLossCents: value == none ? none : value - cost });
+    }
+    return { profileId: data.owner.id, profileName: data.owner.name, holdingsVersion: version(data.items)?,
+        cashCents: data.owner.cashCents, netWorthCents: total, partial, positions };
+}
+
+type Owned = Holding & { profile: string; };
+
+export task leaderboard(price: Pricing) {
+    const data = atomic(task () => {
+        const traders = Schema.decode<Account[]>(rows(`
+            SELECT id, name, owner_user_id AS userId, cash_cents AS cashCents
+            FROM profiles p JOIN profile_accounts a ON p.id = a.profile_id
+            WHERE status = 'active' AND EXISTS (SELECT 1 FROM profile_trades t WHERE t.profile_id = p.id)
+            ORDER BY owner_user_id
+        `)?)?;
+        const items = Schema.decode<Owned[]>(rows("SELECT profile_id AS profile, symbol, quantity FROM profile_holdings")?)?;
+        return { traders, items };
+    })?;
+    const symbols: string[] = [];
+    const seen = new Set<string>();
+    for (const item of data.items) {
+        if (!seen.has(item.symbol)) symbols.push(item.symbol);
+        seen.add(item.symbol);
+    }
+    const quotes = parallel(5) symbols.map(symbol => {
+        const cents = price(symbol, false) catch { _ => none };
+        return { symbol, cents };
+    });
+    const prices = new Map<string, int>();
+    for (const quote of quotes) {
+        const cents = quote.cents;
+        if (cents != none) prices.set(quote.symbol, cents);
+    }
+    const ranks: Rank[] = [];
+    for (const trader of data.traders) {
+        let total = trader.cashCents;
+        let partial = false;
+        for (const item of data.items) {
+            if (item.profile != trader.id) continue;
+            const cents = prices.get(item.symbol);
+            if (cents == none) partial = true;
+            total += (cents ?? 0) * item.quantity;
+        }
+        ranks.push({ userId: trader.userId, netWorthCents: total, partial });
+    }
+    ranks.sort((a, b) => b.netWorthCents - a.netWorthCents);
+    return ranks;
+}
+
+export task activity(user: UserId, offset: int = 0, limit: int = 10) {
+    if (offset < 0 || limit < 1) fail Rejected("Invalid page");
+    return atomic(task () => {
+        const owner = account(user)?;
+        return Schema.decode<Activity[]>(rows(`
+            SELECT * FROM (
+                SELECT 'trade:' || id AS id, 'trade' AS kind, side, symbol, quantity,
+                    price_cents AS priceCents, NULL AS cents, NULL AS counterparty, NULL AS note, created_at AS createdAt
+                FROM profile_trades WHERE profile_id = ?
+                UNION ALL
+                SELECT 'cash:' || id, kind, NULL, NULL, NULL, NULL, abs(amount_cents), counterparty_user_id, note, created_at
+                FROM cash_movements WHERE profile_id = ? AND kind IN ('transfer_sent','transfer_received')
+            ) ORDER BY createdAt DESC, id DESC LIMIT ? OFFSET ?
+        `, owner.id, owner.id, limit, offset)?)?;
+    })?;
+}
+
+export type Activity = {
+    id: string; kind: string; side: string?; symbol: string?; quantity: int?; priceCents: int?;
+    cents: int?; counterparty: UserId?; note: string?; createdAt: int;
+};

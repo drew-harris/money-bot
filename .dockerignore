@@ -1,8 +1,8 @@
-.env
-fnox.toml
-.git
-*.tsbuildinfo
-data
-node_modules
-npm-debug.log*
-pnpm-debug.log*
+*
+!package.json
+!pnpm-lock.yaml
+!thermal.json
+!scripts/build-thermal.sh
+!vendor/thermal-src.tar.gz
+!migrations/
+!src/
