@@ -3,6 +3,9 @@
 A Discord paper-trading bot written in Thermal. Prices come from Yahoo Finance;
 cash and shares are simulated. SQLite stores accounts, trades and transfers.
 
+**[Browse the source with Thermal highlighting](https://drew-harris.github.io/money-bot/)**
+— follow a relative import to open it or click a line number to link to it.
+
 ## Discord experience
 
 - `/portfolio [user]` opens an interactive public portfolio with position,
@@ -178,3 +181,17 @@ language-servers = ["thermal"]
 Launch `pnpm exec hx src/main.th` so Helix finds the repository's `thermal`
 executable. Use `gd` for definitions, `Space k` for hover and `:format` to
 format the current file.
+
+## Source explorer
+
+The static site uses the Thermal Tree-sitter grammar and Helix highlights
+from `vendor/thermal-src.tar.gz`. With Python 3.12+, Node 22, a C compiler
+and `tree-sitter` 0.25.10 on `PATH`, run `python3 site/build.py` and open
+`dist/site/index.html`. The builder checks the highlighted lines against the
+originals. It publishes tracked application sources, tests, migrations, the
+README and project manifests only.
+
+Choose **Settings → Pages → Build and deployment → Source → GitHub Actions**
+once. `.github/workflows/pages.yml` checks pull requests and deploys `dist/site`
+on pushes to `main`. To redeploy, run **Actions → Source explorer → Run workflow**
+on `main`.

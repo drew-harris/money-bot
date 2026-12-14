@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>$path — Money Bot</title>
+  <link rel="stylesheet" href="$stylesheet">
+  <script>
+    let dark = matchMedia("(prefers-color-scheme: dark)").matches;
+    try {
+      const saved = localStorage.getItem("money-bot:dark");
+      if (saved !== null) dark = saved === "true";
+    } catch {}
+    document.documentElement.classList.toggle("dark", dark);
+  </script>
+</head>
+<body>
+  <main>
+    <nav id="files">
+      <h2>Files</h2>
+      $files
+    </nav>
+    <article>
+      <label><input type="checkbox" id="dark"> Dark mode</label>
+      <script>
+        const toggle = document.getElementById("dark");
+        toggle.checked = dark;
+        toggle.onchange = () => {
+          document.documentElement.classList.toggle("dark", toggle.checked);
+          try { localStorage.setItem("money-bot:dark", toggle.checked); } catch {}
+        };
+      </script>
+      <h2>$path</h2>
+      <pre>$code</pre>
+    </article>
+  </main>
+  <hr>
+  <address>
+    <a href="https://github.com/$repo">Money Bot</a>,
+    revision <a href="https://github.com/$repo/commit/$sha">$short</a>.
+    [<a href="https://raw.githubusercontent.com/$repo/$sha/$raw">Plain text</a>]
+  </address>
+</body>
+</html>
